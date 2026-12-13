@@ -1,0 +1,8 @@
+source/warp/
+source/webtest/
+source/termview-web/
+**/__pycache__/
+*.env
+*.key
+*.pem
+share.json

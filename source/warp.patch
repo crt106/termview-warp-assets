@@ -1,0 +1,887 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bb8de9e..8b9a16c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -15505,6 +15505,7 @@ dependencies = [
+  "handlebars",
+  "hashbrown 0.17.1",
+  "hex",
++ "hmac 0.12.1",
+  "http 1.4.0",
+  "http_client",
+  "http_server",
+diff --git a/app/Cargo.toml b/app/Cargo.toml
+index b272ba6..b716bfe 100644
+--- a/app/Cargo.toml
++++ b/app/Cargo.toml
+@@ -113,6 +113,7 @@ getset.workspace = true
+ globset.workspace = true
+ handlebars.workspace = true
+ hex.workspace = true
++hmac = "0.12.1"
+ http.workspace = true
+ http_client.workspace = true
+ image.workspace = true
+diff --git a/app/src/bin/oss.rs b/app/src/bin/oss.rs
+index c3bd6da..7e24ab5 100644
+--- a/app/src/bin/oss.rs
++++ b/app/src/bin/oss.rs
+@@ -11,8 +11,8 @@ fn main() -> Result<()> {
+     let mut state = ChannelState::new(
+         Channel::Oss,
+         ChannelConfig {
+-            app_id: AppId::new("dev", "warp", "WarpOss"),
+-            logfile_name: "warp-oss.log".into(),
++            app_id: AppId::new("dev", "warp", "TermViewWarp"),
++            logfile_name: "termview-warp.log".into(),
+             server_config: WarpServerConfig::production(),
+             oz_config: OzConfig::production(),
+             telemetry_config: None,
+@@ -39,15 +39,15 @@ embed_plist::embed_info_plist_bytes!(r#"
+     <key>CFBundleDevelopmentRegion</key>
+     <string>English</string>
+     <key>CFBundleDisplayName</key>
+-    <string>WarpOss</string>
++    <string>TermViewWarp</string>
+     <key>CFBundleExecutable</key>
+     <string>warp-oss</string>
+     <key>CFBundleIdentifier</key>
+-    <string>dev.warp.WarpOss</string>
++    <string>dev.warp.TermViewWarp</string>
+     <key>CFBundleInfoDictionaryVersion</key>
+     <string>6.0</string>
+     <key>CFBundleName</key>
+-    <string>WarpOss</string>
++    <string>TermViewWarp</string>
+     <key>CFBundlePackageType</key>
+     <string>APPL</string>
+     <key>CFBundleShortVersionString</key>
+diff --git a/app/src/font_fallback.rs b/app/src/font_fallback.rs
+index 6c223dc..a80e386 100644
+--- a/app/src/font_fallback.rs
++++ b/app/src/font_fallback.rs
+@@ -3,15 +3,15 @@ use std::sync::Arc;
+ use lazy_static::lazy_static;
+ use warpui::fonts::ExternalFontFamily;
+ 
++#[cfg(not(target_family = "wasm"))]
+ use crate::ChannelState;
+ 
+ fn url_for_font(family_name: &str, font_file: &str) -> String {
+-    format!(
+-        "{}/assets/client/static/fallback-fonts/{}/{}",
+-        ChannelState::server_root_url(),
+-        family_name,
+-        font_file
+-    )
++    #[cfg(target_family = "wasm")]
++    let root = crate::private_share::origin().unwrap_or_default();
++    #[cfg(not(target_family = "wasm"))]
++    let root = ChannelState::server_root_url();
++    format!("{root}/assets/client/static/fallback-fonts/{family_name}/{font_file}")
+ }
+ 
+ lazy_static! {
+diff --git a/app/src/lib.rs b/app/src/lib.rs
+index 14521c8..762d60b 100644
+--- a/app/src/lib.rs
++++ b/app/src/lib.rs
+@@ -127,6 +127,7 @@ pub mod integration_testing;
+ pub mod keyboard;
+ pub mod launch_configs;
+ pub mod pane_group;
++mod private_share;
+ pub mod resource_center;
+ pub mod root_view;
+ pub mod search;
+diff --git a/app/src/pane_group/mod.rs b/app/src/pane_group/mod.rs
+index b2ae6c8..2c62aca 100644
+--- a/app/src/pane_group/mod.rs
++++ b/app/src/pane_group/mod.rs
+@@ -37,7 +37,6 @@ use warp_core::send_telemetry_from_ctx;
+ use warp_core::ui::appearance::Appearance;
+ use warp_errors::report_if_error;
+ use warp_features::FeatureFlag;
+-use warp_server_auth::auth_state::AuthStateProvider;
+ use warp_terminal::focus_env::add_session_focus_env_vars;
+ use warp_terminal::shell::{ShellLaunchData, ShellName, ShellType};
+ use warp_util::local_or_remote_path::LocalOrRemotePath;
+@@ -89,8 +88,6 @@ use crate::app_state::{
+     LeafSnapshot, NotebookPaneSnapshot, PaneNodeSnapshot, PaneUuid, SettingsPaneSnapshot,
+     TerminalPaneSnapshot, WorkflowPaneSnapshot,
+ };
+-use crate::auth::auth_manager::AuthManager;
+-use crate::auth::auth_view_modal::AuthViewVariant;
+ use crate::banner::{Banner, BannerEvent, BannerState, BannerTextContent, DismissalType};
+ use crate::cloud_object::Space;
+ use crate::cmd_or_ctrl_shift;
+@@ -2627,17 +2624,8 @@ impl PaneGroup {
+             return;
+         };
+ 
+-        if AuthStateProvider::as_ref(ctx)
+-            .get()
+-            .is_anonymous_or_logged_out()
+-        {
+-            AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
+-                auth_manager.attempt_login_gated_feature(
+-                    "Share Session",
+-                    AuthViewVariant::ShareRequirementCloseable,
+-                    ctx,
+-                )
+-            });
++        if !crate::private_share::can_publish() {
++            log::warn!("TermView sharing needs a local profile");
+             return;
+         }
+ 
+diff --git a/app/src/private_share.rs b/app/src/private_share.rs
+new file mode 100644
+index 0000000..2a6b759
+--- /dev/null
++++ b/app/src/private_share.rs
+@@ -0,0 +1,115 @@
++use anyhow::{Context, Result};
++#[cfg(not(target_family = "wasm"))]
++use hmac::{Hmac, Mac};
++use session_sharing_protocol::common::{SessionId, UserID};
++use std::sync::LazyLock;
++use url::Url;
++
++#[cfg(not(target_family = "wasm"))]
++#[derive(serde::Deserialize)]
++struct Profile {
++    origin: String,
++    key: String,
++    session: Option<String>,
++}
++
++fn checked_origin(source: &str) -> Option<String> {
++    let url = Url::parse(source).ok()?;
++    if url.host().is_none()
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.path() != "/"
++        || url.query().is_some()
++        || url.fragment().is_some()
++    {
++        return None;
++    }
++    match (url.scheme(), url.host_str()?) {
++        ("https", _) | ("http", "127.0.0.1" | "[::1]") => Some(url.origin().ascii_serialization()),
++        _ => None,
++    }
++}
++
++// Read one immutable profile, so a settings change cannot redirect an active session.
++#[cfg(not(target_family = "wasm"))]
++static PROFILE: LazyLock<Option<Profile>> = LazyLock::new(|| {
++    let path = std::env::var_os("TERMVIEW_CONFIG")
++        .map(std::path::PathBuf::from)
++        .or_else(|| dirs::config_dir().map(|d| d.join("TermViewWarp").join("share.json")))?;
++    let mut p: Profile = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
++    p.origin = checked_origin(&p.origin)?;
++    if p.key.len() != 64 || !p.key.bytes().all(|b| b.is_ascii_hexdigit()) {
++        return None;
++    }
++    Some(p)
++});
++
++pub fn origin() -> Option<String> {
++    #[cfg(not(target_family = "wasm"))]
++    {
++        PROFILE.as_ref().map(|p| p.origin.clone())
++    }
++    #[cfg(target_family = "wasm")]
++    {
++        checked_origin(&web_sys::window()?.location().origin().ok()?)
++    }
++}
++
++fn proof(scope: &str) -> Option<String> {
++    #[cfg(not(target_family = "wasm"))]
++    {
++        let profile = PROFILE.as_ref()?;
++        if let Some(session) = &profile.session {
++            return (scope == format!("read:{session}")).then(|| profile.key.clone());
++        }
++        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(profile.key.as_bytes()).ok()?;
++        mac.update(scope.as_bytes());
++        Some(hex::encode(mac.finalize().into_bytes()))
++    }
++    #[cfg(target_family = "wasm")]
++    {
++        let loc = web_sys::window()?.location();
++        if scope != format!("read:{}", loc.pathname().ok()?.strip_prefix("/session/")?) {
++            return None;
++        }
++        let hash = loc.hash().ok()?;
++        let token = hash.strip_prefix("#k=")?;
++        (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
++            .then(|| token.to_owned())
++    }
++}
++
++pub fn can_publish() -> bool {
++    origin().is_some() && proof("publish:v1").is_some()
++}
++
++pub fn endpoint(path: &str) -> Option<String> {
++    if !path.starts_with("/sessions/") {
++        return None;
++    }
++    let root = origin()?;
++    Some(format!("ws{}{path}", root.strip_prefix("http")?))
++}
++
++pub fn link(id: &SessionId) -> Option<String> {
++    Some(format!(
++        "{}/session/{id}#k={}",
++        origin()?,
++        proof(&format!("read:{id}"))?
++    ))
++}
++
++pub fn publisher() -> Result<UserID> {
++    Ok(UserID {
++        access_token: Some(proof("publish:v1").context("Missing TermView profile")?),
++        ..UserID::default()
++    })
++}
++
++pub fn viewer(id: &SessionId) -> Result<UserID> {
++    static DEVICE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
++    Ok(UserID {
++        anonymous_id: DEVICE.clone(),
++        access_token: Some(proof(&format!("read:{id}")).context("Missing invitation")?),
++    })
++}
+diff --git a/app/src/root_view.rs b/app/src/root_view.rs
+index fba453d..a8e8cc5 100644
+--- a/app/src/root_view.rs
++++ b/app/src/root_view.rs
+@@ -1928,7 +1928,13 @@ impl RootView {
+             workspace_setting,
+         };
+ 
+-        let auth_onboarding_state = if auth_state.is_logged_in() {
++        // A private viewer authenticates to its own relay, without a Warp account handoff.
++        let private_viewer = matches!(
++            &workspace_args.workspace_setting,
++            NewWorkspaceSource::SharedSessionAsViewer { session_id }
++                if crate::private_share::origin().is_some() && crate::private_share::viewer(session_id).is_ok()
++        );
++        let auth_onboarding_state = if private_viewer || auth_state.is_logged_in() {
+             AuthOnboardingState::Terminal(workspace_args.create_workspace(ctx))
+         } else {
+             cfg_if! {
+@@ -3233,6 +3239,11 @@ impl RootView {
+                 // Generic session link: ambient-ness (if any) is discovered at SessionJoined.
+                 workspace.add_tab_for_joining_shared_session(*session_id, false, ctx);
+             });
++        } else if crate::private_share::origin().is_some()
++            && crate::private_share::viewer(session_id).is_ok()
++        {
++            open_shared_session_as_viewer(session_id, ctx);
++            return true;
+         } else if !self
+             .auth_onboarding_state
+             .retarget_pending_workspace_for_shared_session(*session_id)
+diff --git a/app/src/terminal/model/alt_screen.rs b/app/src/terminal/model/alt_screen.rs
+index 0d02b2f..b508342 100644
+--- a/app/src/terminal/model/alt_screen.rs
++++ b/app/src/terminal/model/alt_screen.rs
+@@ -316,6 +316,39 @@ impl AltScreen {
+         )
+     }
+ 
++    pub(crate) fn sharing_snapshot(&self) -> String {
++        use std::fmt::Write as _;
++        let mut output = String::from("\x1b[0m\x1b[2J\x1b[H");
++        let last = self.columns().saturating_sub(1);
++        for row in 0..self.total_rows() {
++            let text = self.grid_handler.bounds_to_string(
++                Point::new(row, 0),
++                Point::new(row, last),
++                true,
++                RespectObfuscatedSecrets::Yes,
++                true,
++                RespectDisplayedOutput::No,
++            );
++            let _ = write!(
++                output,
++                "\x1b[{};1H{}",
++                row + 1,
++                text.trim_end_matches(['\r', '\n'])
++            );
++        }
++        let p = self.grid_handler.cursor_point();
++        let _ = write!(output, "\x1b[0m\x1b[{};{}H", p.row + 1, p.col + 1);
++        for (mode, code) in [
++            (TermMode::APP_CURSOR, 1),
++            (TermMode::SHOW_CURSOR, 25),
++            (TermMode::BRACKETED_PASTE, 2004),
++        ] {
++            let action = if self.is_mode_set(mode) { 'h' } else { 'l' };
++            let _ = write!(output, "\x1b[?{code}{action}");
++        }
++        output
++    }
++
+     pub fn output_to_string(&self) -> String {
+         self.grid_handler.bounds_to_string(
+             Point::new(0, 0),
+diff --git a/app/src/terminal/shared_session/mod.rs b/app/src/terminal/shared_session/mod.rs
+index 700c4de..8446be2 100644
+--- a/app/src/terminal/shared_session/mod.rs
++++ b/app/src/terminal/shared_session/mod.rs
+@@ -3,8 +3,7 @@ use instant::Duration;
+ use serde::{Deserialize, Serialize};
+ use session_sharing_protocol::common::{Role, Scrollback, ScrollbackBlock, SessionId};
+ use session_sharing_protocol::sharer::SessionSourceType;
+-use warp_core::channel::{Channel, ChannelState};
+-use warp_features::FeatureFlag;
++use warp_core::channel::ChannelState;
+ use warpui::keymap::ContextPredicate;
+ use warpui::{AppContext, WindowId, id};
+ 
+@@ -337,36 +336,11 @@ pub fn join_native_intent(session_id: &SessionId) -> String {
+ 
+ /// Returns the link to join a shared session.
+ pub fn join_link(session_id: &SessionId) -> String {
+-    // For non-bundled builds against the staging server, use the native app intent
+-    // because the staging web URL won't resolve to a local build.
+-    let use_web_url = !ChannelState::uses_staging_server() || cfg!(feature = "release_bundle");
+-
+-    let mut link = if use_web_url {
+-        format!("{}/session/{}", ChannelState::server_root_url(), session_id,)
+-    } else {
+-        join_native_intent(session_id)
+-    };
+-
+-    // If this is a preview build, route the sharing link to the preview server.
+-    if matches!(ChannelState::channel(), Channel::Preview) {
+-        link.push_str("?preview=true");
+-    }
+-
+-    link
++    crate::private_share::link(session_id).unwrap_or_default()
+ }
+ 
+-/// Returns the full session sharing URL given a path.
+ pub fn connect_endpoint(path: String) -> Option<String> {
+-    let base = ChannelState::session_sharing_server_url()?;
+-    if FeatureFlag::SessionSharingAcls.is_enabled() {
+-        let version = ChannelState::app_version().unwrap_or("v0.00.000");
+-        if path.contains("?") {
+-            return Some(format!("{base}{path}&version={version}"));
+-        } else {
+-            return Some(format!("{base}{path}?version={version}"));
+-        }
+-    }
+-    Some(format!("{base}{path}"))
++    crate::private_share::endpoint(&path)
+ }
+ 
+ /// The event number for events sent to the server. The newtype
+diff --git a/app/src/terminal/shared_session/share_modal/body.rs b/app/src/terminal/shared_session/share_modal/body.rs
+index 86708b4..086801c 100644
+--- a/app/src/terminal/shared_session/share_modal/body.rs
++++ b/app/src/terminal/shared_session/share_modal/body.rs
+@@ -156,15 +156,15 @@ impl Body {
+             > max_session_size.as_u64();
+ 
+         let scrollback_from_active_block_message = if model.is_alt_screen_active() {
+-            "Share from current screen"
++            "从当前屏幕开始"
+         } else if model
+             .block_list()
+             .active_block()
+             .is_active_and_long_running()
+         {
+-            "Share from current block"
++            "从当前命令块开始"
+         } else {
+-            "Share without scrollback"
++            "不分享先前历史"
+         };
+ 
+         let mut options = vec![
+@@ -175,7 +175,7 @@ impl Body {
+                 is_disabled: is_scrollback_from_active_block_disabled,
+             },
+             ScrollbackOption {
+-                label: "Share from start of session",
++                label: "包含全部终端历史",
+                 scrollback_type: SharedSessionScrollbackType::All,
+                 mouse_state_handle: Default::default(),
+                 is_disabled: is_all_scrollback_disabled,
+@@ -208,7 +208,7 @@ impl Body {
+             options.insert(
+                 0,
+                 ScrollbackOption {
+-                    label: "Share from selected block and onwards",
++                    label: "从选中的命令块开始",
+                     scrollback_type,
+                     mouse_state_handle: Default::default(),
+                     is_disabled,
+@@ -239,7 +239,7 @@ impl View for Body {
+                 ButtonVariant::Accent,
+                 self.button_mouse_states.start_sharing_button.clone(),
+             )
+-            .with_centered_text_label(String::from("Start sharing"))
++            .with_centered_text_label(String::from("开始分享并复制链接"))
+             .with_style(style::button_styles());
+ 
+         // If none of the scrollback options are available, the start sharing
+diff --git a/app/src/terminal/shared_session/share_modal/mod.rs b/app/src/terminal/shared_session/share_modal/mod.rs
+index 1c78982..68c453f 100644
+--- a/app/src/terminal/shared_session/share_modal/mod.rs
++++ b/app/src/terminal/shared_session/share_modal/mod.rs
+@@ -27,7 +27,7 @@ use denied_body::{DeniedBody, DeniedBodyEvent};
+ use self::body::BodyEvent;
+ use super::{SharedSessionActionSource, SharedSessionScrollbackType};
+ 
+-const MODAL_HEADER: &str = "Share session";
++const MODAL_HEADER: &str = "TermView · 分享到自己的服务器";
+ const SESSION_LIMIT_REACHED_HEADER: &str = "Shared session limit reached";
+ 
+ pub struct ShareSessionModal {
+diff --git a/app/src/terminal/shared_session/sharer/network.rs b/app/src/terminal/shared_session/sharer/network.rs
+index b56b89c..382596e 100644
+--- a/app/src/terminal/shared_session/sharer/network.rs
++++ b/app/src/terminal/shared_session/sharer/network.rs
+@@ -20,6 +20,8 @@ use futures_util::stream::AbortHandle;
+ use futures_util::{SinkExt, StreamExt};
+ use instant::Instant;
+ use parking_lot::FairMutex;
++#[cfg(not(any(test, feature = "integration_tests")))]
++use session_sharing_protocol::common::SelectedAgentModel;
+ use session_sharing_protocol::common::{
+     ActivePrompt, ActivePromptUpdate, AgentPromptFailureReason, AgentPromptRequest,
+     AgentPromptRequestId, CommandExecutionFailureReason, CommandExecutionRequestId, ControlAction,
+@@ -27,12 +29,10 @@ use session_sharing_protocol::common::{
+     InputOperationSeqNo, InputUpdate, OrderedTerminalEvent, OrderedTerminalEventType,
+     ParticipantId, ParticipantList, ParticipantPresenceUpdate, Role, RoleRequestId,
+     RoleRequestResponse, Scrollback, Selection, SelectionUpdate, SessionId,
+-    UniversalDeveloperInputContext, UniversalDeveloperInputContextUpdate, UserID, WindowSize,
++    UniversalDeveloperInputContext, UniversalDeveloperInputContextUpdate, WindowSize,
+     WriteToPtyFailureReason, WriteToPtyRequestId,
+ };
+ #[cfg(not(any(test, feature = "integration_tests")))]
+-use session_sharing_protocol::common::{SelectedAgentModel, TelemetryContext};
+-#[cfg(not(any(test, feature = "integration_tests")))]
+ use session_sharing_protocol::sharer::InitPayload;
+ use session_sharing_protocol::sharer::{
+     AddGuestsResponse, DownstreamMessage, FailedToAddGuestsReason, FailedToInitializeSessionReason,
+@@ -43,7 +43,6 @@ use session_sharing_protocol::sharer::{
+ };
+ use warp_errors::report_error;
+ use warp_features::FeatureFlag;
+-use warp_server_auth::auth_state::AuthStateProvider;
+ use warp_server_auth::user_uid::UserUid;
+ use warp_terminal::model::BlockId;
+ use warpui::r#async::{FutureExt as _, Spawnable, SpawnableOutput, Timer};
+@@ -51,9 +50,6 @@ use warpui::{Entity, ModelContext, RetryOption, SingletonEntity};
+ use websocket::{Message, Sink, Stream, WebSocket, WebsocketMessage as _};
+ 
+ use crate::editor::{CrdtOperation, ReplicaId};
+-use crate::server::server_api::ServerApiProvider;
+-#[cfg(not(any(test, feature = "integration_tests")))]
+-use crate::server::telemetry::telemetry_context;
+ use crate::terminal::TerminalModel;
+ #[cfg(not(any(test, feature = "integration_tests")))]
+ use crate::terminal::shared_session::SharedSessionScrollbackType;
+@@ -258,7 +254,6 @@ struct StartupConfig {
+     universal_developer_input_context: UniversalDeveloperInputContext,
+     lifetime: Lifetime,
+     selected_model_id: String,
+-    share_with_team_uid: Option<cloud_objects::ids::ServerId>,
+ }
+ 
+ #[derive(Debug)]
+@@ -507,7 +502,13 @@ impl Network {
+         ctx: &mut ModelContext<Self>,
+     ) -> Self {
+         let (ws_proxy_tx, ws_proxy_rx) = async_channel::unbounded();
+-        let scrollback = scrollback_type.to_scrollback(&model.lock());
++        let (scrollback, screen) = {
++            let model = model.lock();
++            let screen = model
++                .is_alt_screen_active()
++                .then(|| model.alt_screen().sharing_snapshot());
++            (scrollback_type.to_scrollback(&model), screen)
++        };
+         let num_bytes_scrollback = scrollback.num_bytes();
+         let (selection_throttled_tx, selection_rx) = async_channel::unbounded();
+         let selection_throttled_rx = throttle(SELECTION_THROTTLE_PERIOD, selection_rx);
+@@ -533,7 +534,6 @@ impl Network {
+             universal_developer_input_context: universal_developer_input_context.clone(),
+             lifetime,
+             selected_model_id,
+-            share_with_team_uid: team_uid,
+         };
+ 
+         let mut network = Network {
+@@ -578,6 +578,14 @@ impl Network {
+                 cause: None,
+             });
+         } else {
++            // A static full-screen program may not repaint after the viewer joins.
++            if let Some(screen) = screen {
++                network.send_ordered_terminal_event_message(
++                    OrderedTerminalEventType::PtyBytesRead {
++                        bytes: lz4_flex::block::compress_prepend_size(screen.as_bytes()),
++                    },
++                );
++            }
+             network.start_ordered_terminal_events_listener(ordered_events_rx, ctx);
+             network.start_create_session_attempt(ctx);
+         }
+@@ -921,21 +929,12 @@ impl Network {
+             }
+         }
+ 
+-        let auth_client = ServerApiProvider::as_ref(ctx).get_auth_client();
+-        let anonymous_id = AuthStateProvider::as_ref(ctx).get().anonymous_id();
+         let connect_handle = ctx.spawn(
+             async move {
+                 let Some(create_endpoint) = connect_endpoint("/sessions/create".to_owned()) else {
+                     anyhow::bail!("This channel does not support session-sharing.");
+                 };
+-                let user_id = UserID {
+-                    anonymous_id,
+-                    access_token: auth_client
+-                        .get_or_refresh_access_token()
+-                        .await
+-                        .ok()
+-                        .and_then(|token| token.bearer_token()),
+-                };
++                let user_id = crate::private_share::publisher()?;
+                 log::info!("Connecting to session sharing server");
+                 let socket = WebSocket::connect(&create_endpoint, None::<&str>).await?;
+                 log::info!("Connected to session sharing server; preparing initialization");
+@@ -963,7 +962,7 @@ impl Network {
+                         selection: network.cached_latest_state.selection.clone(),
+                         init_block_id: config.init_block_id.into(),
+                         input_replica_id: config.input_replica_id.into(),
+-                        telemetry_context: Some(TelemetryContext(telemetry_context().as_value())),
++                        telemetry_context: None,
+                         universal_developer_input_context: Some(UniversalDeveloperInputContext {
+                             selected_model: Some(SelectedAgentModel::new(config.selected_model_id)),
+                             ..universal_developer_input_context
+@@ -976,7 +975,7 @@ impl Network {
+                             supports_full_role: true,
+                             supports_full_role_for_real: true,
+                         },
+-                        share_with_team_uid: config.share_with_team_uid.map(String::from),
++                        share_with_team_uid: None,
+                     });
+                     if let Err(e) = network.ws_proxy_tx.try_send(message) {
+                         sharer_error!(network, "Sharer failed to send initialization message: {e}");
+@@ -1201,8 +1200,6 @@ impl Network {
+             return;
+         };
+ 
+-        let auth_client = ServerApiProvider::as_ref(ctx).get_auth_client();
+-        let auth_state = AuthStateProvider::as_ref(ctx).get().clone();
+         let spawner = ctx.spawner();
+         self.start_reconnect_task(
+             move || {
+@@ -1210,20 +1207,11 @@ impl Network {
+                     "Attempting to reconnect shared session as sharer; session_id={session_id:?}"
+                 );
+                 let reconnect_endpoint = reconnect_endpoint.clone();
+-                let auth_state = auth_state.clone();
+-                let auth_client = auth_client.clone();
+                 let reconnect_token = reconnect_token.clone();
+                 let spawner = spawner.clone();
+                 async move {
+                     let socket = WebSocket::connect(&reconnect_endpoint, None::<&str>).await?;
+-                    let user_id = UserID {
+-                        anonymous_id: auth_state.anonymous_id(),
+-                        access_token: auth_client
+-                            .get_or_refresh_access_token()
+-                            .await
+-                            .ok()
+-                            .and_then(|token| token.bearer_token()),
+-                    };
++                    let user_id = crate::private_share::publisher()?;
+                     let payload = spawner
+                         .spawn(move |network, _| {
+                             let latest_block_id =
+diff --git a/app/src/terminal/shared_session/viewer/network.rs b/app/src/terminal/shared_session/viewer/network.rs
+index 84b3665..bdc99c8 100644
+--- a/app/src/terminal/shared_session/viewer/network.rs
++++ b/app/src/terminal/shared_session/viewer/network.rs
+@@ -19,7 +19,7 @@ use session_sharing_protocol::common::{
+     LinkAccessLevelUpdateResponse, ParticipantId, ParticipantList, ParticipantPresenceUpdate,
+     RemoveGuestResponse, Role, RoleRequestId, RoleRequestResponse, Selection, SelectionUpdate,
+     ServerConversationToken, SessionId, TeamAccessLevelUpdateResponse, TeamAclData,
+-    TelemetryContext, UniversalDeveloperInputContext, UniversalDeveloperInputContextUpdate,
++    UniversalDeveloperInputContext, UniversalDeveloperInputContextUpdate,
+     UpdatePendingUserRoleResponse, UserID, WindowSize, WriteToPtyFailureReason,
+     WriteToPtyRequestId, WriteToPtySeqNo,
+ };
+@@ -29,20 +29,14 @@ use session_sharing_protocol::viewer::{
+ };
+ use warp_errors::report_error;
+ use warp_features::FeatureFlag;
+-use warp_server_auth::auth_state::{AuthState, AuthStateProvider};
+ use warp_server_auth::user_uid::UserUid;
+-use warp_server_client::auth::AuthClient;
+ use warp_terminal::event_listener::ChannelEventListener;
+ use warp_terminal::model::BlockId;
+ use warpui::r#async::{SpawnedFutureHandle, Timer};
+-use warpui::{
+-    Entity, ModelContext, ModelHandle, RequestState, RetryOption, SingletonEntity, WeakViewHandle,
+-};
++use warpui::{Entity, ModelContext, ModelHandle, RequestState, RetryOption, WeakViewHandle};
+ use websocket::{Message, Sink, Stream, WebsocketMessage as _};
+ 
+ use crate::editor::{CrdtOperation, ReplicaId};
+-use crate::server::server_api::ServerApiProvider;
+-use crate::server::telemetry::telemetry_context;
+ use crate::terminal::shared_session::shared_handlers::RemoteUpdateGuard;
+ use crate::terminal::shared_session::viewer::event_loop::{
+     EventLoop, SharedSessionInitialLoadMode,
+@@ -277,30 +271,13 @@ impl Network {
+         model
+     }
+ 
+-    async fn get_user_id(
+-        auth_client: Arc<dyn AuthClient>,
+-        auth_state: &AuthState,
+-    ) -> anyhow::Result<UserID> {
+-        let user_id = UserID {
+-            anonymous_id: auth_state.anonymous_id(),
+-            access_token: auth_client
+-                .get_or_refresh_access_token()
+-                .await
+-                .ok()
+-                .and_then(|token| token.bearer_token()),
+-        };
+-        anyhow::Ok(user_id)
+-    }
+-
+     async fn connect_websocket_and_get_user_id(
+         session_id: SessionId,
+-        auth_client: Arc<dyn AuthClient>,
+-        auth_state: Arc<AuthState>,
+     ) -> anyhow::Result<((impl Sink, impl Stream), UserID)> {
+         let Some(join_endpoint) = connect_endpoint(format!("/sessions/join/{session_id}")) else {
+             bail!("This channel does not support session-sharing.");
+         };
+-        let user_id = Self::get_user_id(auth_client, &auth_state).await?;
++        let user_id = crate::private_share::viewer(&session_id)?;
+         let socket = websocket::WebSocket::connect(&join_endpoint, None::<&str>).await?;
+         anyhow::Ok(((socket.split().await), user_id))
+     }
+@@ -376,15 +353,9 @@ impl Network {
+         ws_proxy_rx: async_channel::Receiver<UpstreamMessage>,
+         ctx: &mut ModelContext<Self>,
+     ) {
+-        let auth_client = ServerApiProvider::as_ref(ctx).get_auth_client();
+-        let auth_state = AuthStateProvider::as_ref(ctx).get().clone();
+         // Open a websocket to the server to join the session.
+         ctx.spawn(
+-            Self::connect_websocket_and_get_user_id(
+-                session_id,
+-                auth_client,
+-                auth_state,
+-            ),
++            Self::connect_websocket_and_get_user_id(session_id),
+             move |network, conn, ctx| match conn {
+                 Ok(((sink, stream), user_id)) => {
+                     let initialize_message = UpstreamMessage::Initialize(InitPayload {
+@@ -392,7 +363,7 @@ impl Network {
+                         user_id,
+                         last_received_event_no: None,
+                         latest_block_id: None,
+-                        telemetry_context: Some(TelemetryContext(telemetry_context().as_value())),
++                        telemetry_context: None,
+                         feature_support: FeatureSupport {
+                             supports_agent_view: FeatureFlag::AgentView.is_enabled(),
+                             supports_full_role: true,
+@@ -441,16 +412,10 @@ impl Network {
+             return;
+         };
+         let session_id = self.session_id;
+-        let auth_client = ServerApiProvider::as_ref(ctx).get_auth_client();
+-        let auth_state = AuthStateProvider::as_ref(ctx).get().clone();
+         let abort_handle = ctx.spawn_with_retry_on_error(
+             move || {
+                 log::info!("Attempting to reconnect to session sharing server as viewer");
+-                Self::connect_websocket_and_get_user_id(
+-                    session_id,
+-                    auth_client.clone(),
+-                    auth_state.clone(),
+-                )
++                Self::connect_websocket_and_get_user_id(session_id)
+             },
+             RECONNECT_RETRY_STRATEGY,
+             move |network, conn, ctx| match conn {
+@@ -463,7 +428,7 @@ impl Network {
+                         user_id,
+                         last_received_event_no,
+                         latest_block_id: Some(latest_block_id.into()),
+-                        telemetry_context: Some(TelemetryContext(telemetry_context().as_value())),
++                        telemetry_context: None,
+                         feature_support: FeatureSupport {
+                             supports_agent_view: FeatureFlag::AgentView.is_enabled(),
+                             supports_full_role: true,
+@@ -496,24 +461,8 @@ impl Network {
+         self.stage = Stage::Reconnecting { abort_handle };
+     }
+ 
+-    /// Fetches the new user id and reconnectes to the websocket.
+     pub fn reauthenticate_viewer(&mut self, ctx: &mut ModelContext<Self>) {
+-        let auth_client = ServerApiProvider::as_ref(ctx).get_auth_client();
+-        let auth_state = AuthStateProvider::as_ref(ctx).get().clone();
+-        ctx.spawn(
+-            async move { Self::get_user_id(auth_client, &auth_state).await },
+-            |network, res, ctx| match res {
+-                Ok(user_id) => {
+-                    let message = UpstreamMessage::Reauthenticated { user_id };
+-                    network.send_message_to_server(message);
+-                    log::info!("Viewer reconnecting: reauthentication completed");
+-                    network.reconnect_websocket(ctx);
+-                }
+-                Err(e) => {
+-                    log::warn!("Failed to reauthenticate viewer: {e}");
+-                }
+-            },
+-        );
++        self.reconnect_websocket(ctx);
+     }
+ 
+     fn process_websocket_message(&mut self, message: Message, ctx: &mut ModelContext<Self>) {
+diff --git a/app/src/terminal/view/init.rs b/app/src/terminal/view/init.rs
+index 149a9a8..0bfac07 100644
+--- a/app/src/terminal/view/init.rs
++++ b/app/src/terminal/view/init.rs
+@@ -931,7 +931,7 @@ pub fn init(app: &mut AppContext) {
+     app.register_editable_bindings([
+         EditableBinding::new(
+             "terminal:share_current_session",
+-            "Share current session",
++            "Share current session · TermView 自建分享",
+             TerminalAction::OpenShareSessionModal {
+                 source: SharedSessionActionSource::CommandPalette,
+             },
+@@ -941,12 +941,11 @@ pub fn init(app: &mut AppContext) {
+         )
+         .with_custom_action(CustomAction::ShareCurrentSession)
+         .with_enabled(|| {
+-            FeatureFlag::CreatingSharedSessions.is_enabled()
+-                && ContextFlag::CreateSharedSession.is_enabled()
++            crate::private_share::can_publish() && ContextFlag::CreateSharedSession.is_enabled()
+         }),
+         EditableBinding::new(
+             "terminal:stop_sharing_current_session",
+-            "Stop sharing current session",
++            "Stop sharing current session · 停止分享",
+             TerminalAction::StopSharingCurrentSession {
+                 source: SharedSessionActionSource::CommandPalette,
+             },
+diff --git a/app/src/terminal/view/pane_impl.rs b/app/src/terminal/view/pane_impl.rs
+index 846d95e..db6daef 100644
+--- a/app/src/terminal/view/pane_impl.rs
++++ b/app/src/terminal/view/pane_impl.rs
+@@ -694,11 +694,11 @@ impl BackingView for TerminalView {
+                         .into_item(),
+                 );
+             }
+-        } else if FeatureFlag::CreatingSharedSessions.is_enabled()
++        } else if crate::private_share::can_publish()
+             && ContextFlag::CreateSharedSession.is_enabled()
+         {
+             items.push(
+-                MenuItemFields::new("Share session")
++                MenuItemFields::new("TermView · 分享当前终端")
+                     .with_on_select_action(TerminalAction::OpenShareSessionModal { source })
+                     .into_item(),
+             );
+diff --git a/app/src/terminal/view/shared_session/view_impl.rs b/app/src/terminal/view/shared_session/view_impl.rs
+index cae0b48..5e69369 100644
+--- a/app/src/terminal/view/shared_session/view_impl.rs
++++ b/app/src/terminal/view/shared_session/view_impl.rs
+@@ -584,6 +584,15 @@ impl TerminalView {
+         bypass_conversation_guard: bool,
+         ctx: &mut ViewContext<Self>,
+     ) {
++        if !crate::private_share::can_publish()
++            || !matches!(
++                source.source_type,
++                session_sharing_protocol::sharer::SessionSourceType::User
++            )
++        {
++            log::warn!("TermView only publishes explicitly shared local terminals");
++            return;
++        }
+         // We should only be attempting to share a session
+         // if it is bootstrapped.
+         //
+@@ -684,8 +693,6 @@ impl TerminalView {
+             started_at,
+             ctx,
+         );
+-        let skip_sharing_dialog =
+-            matches!(share_source, Some(SharedSessionActionSource::FooterChip));
+ 
+         self.pane_configuration.update(ctx, |pane_config, ctx| {
+             pane_config.refresh_pane_header_overflow_menu_items(ctx);
+@@ -697,9 +704,6 @@ impl TerminalView {
+                 }),
+                 ctx,
+             );
+-            if !skip_sharing_dialog {
+-                pane_config.toggle_sharing_dialog(SharingDialogSource::StartedSessionShare, ctx);
+-            }
+             pane_config.notify_header_content_changed(ctx);
+         });
+ 
+diff --git a/app/src/uri/web_intent_parser.rs b/app/src/uri/web_intent_parser.rs
+index 853a1a9..5a20a0a 100644
+--- a/app/src/uri/web_intent_parser.rs
++++ b/app/src/uri/web_intent_parser.rs
+@@ -24,14 +24,19 @@ pub enum WebIntent {
+ 
+ impl WebIntent {
+     pub fn try_from_url(url: &Url) -> Result<Self> {
+-        // Only handle URLs that point at the current channel's web server.
+-        let server_root = ChannelState::server_root_url();
+-        let server_root_url = Url::parse(&server_root)?;
+-        if url.scheme() != server_root_url.scheme()
+-            || url.domain() != server_root_url.domain()
+-            || url.port_or_known_default() != server_root_url.port_or_known_default()
++        // Only the session path may use the configured private origin.
++        let session_path = url.path().starts_with("/session/");
++        let server_root = if session_path {
++            crate::private_share::origin().ok_or_else(|| anyhow!("Private sharing disabled"))?
++        } else {
++            ChannelState::server_root_url().to_string()
++        };
++        let expected = Url::parse(&server_root)?;
++        if url.origin() != expected.origin()
++            || !url.username().is_empty()
++            || url.password().is_some()
+         {
+-            return Err(anyhow!("Attempting to parse invalid url: {}", url));
++            return Err(anyhow!("Unsupported link origin"));
+         }
+ 
+         let segments = url
+diff --git a/app/src/workspace/view.rs b/app/src/workspace/view.rs
+index b7d27d1..70a9504 100644
+--- a/app/src/workspace/view.rs
++++ b/app/src/workspace/view.rs
+@@ -4800,7 +4800,7 @@ impl Workspace {
+         ));
+ 
+         self.toast_stack.update(ctx, |toast_stack, ctx| {
+-            let toast = DismissibleToast::default("Remote control link copied.".to_string());
++            let toast = DismissibleToast::default("TermView 链接已复制 · 访客默认只读".to_string());
+             toast_stack.add_ephemeral_toast(toast, ctx);
+         });
+     }

@@ -1,0 +1,34 @@
+{
+  "warp.wasm.gz.part00": {
+    "bytes": 6291456,
+    "sha256": "a24c0fa199eb6b1f47dbb8a510c652c5f212f05acfef751e6742d8ed50639299"
+  },
+  "warp.wasm.gz.part01": {
+    "bytes": 6291456,
+    "sha256": "7c5f4a4917f1368ee5082eceb6265298893939ce5de3f579de34bcd23406637b"
+  },
+  "warp.wasm.gz.part02": {
+    "bytes": 6291456,
+    "sha256": "5d64d3809cf670c9a1ce7fd1fe8a9e971e4a76209c3ca06c6c72f6166f7c23dd"
+  },
+  "warp.wasm.gz.part03": {
+    "bytes": 6291456,
+    "sha256": "77f76689b97452be68a0bb2e5b921d3aeb65f9474126eb8896488e5dbedc98e3"
+  },
+  "warp.wasm.gz.part04": {
+    "bytes": 6208793,
+    "sha256": "c12c47445f69182cc8c0a3d592f2dc5b6b72068ca789812d4351649b57a2a340"
+  },
+  "NotoSansSC-Regular.ttf.gz": {
+    "bytes": 6303490,
+    "sha256": "87aa95fd0bff327b16ea90d0afe649b6201cc1905b9af5177816304f8e19cc2e"
+  },
+  "NotoSansSC-Bold.ttf.gz": {
+    "bytes": 6382101,
+    "sha256": "aaca1266d38fde231390cc5cff6a4c8a59eed9694146e0c2bdcac8cf34fffc84"
+  },
+  "NotoSansSymbols2-Regular.ttf.gz": {
+    "bytes": 535467,
+    "sha256": "3d754a4680ffe199881ef6f15e39cf0b2a14a04e5508322bf6300d2af867da72"
+  }
+}
