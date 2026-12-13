@@ -22,6 +22,460 @@ index b272ba6..b716bfe 100644
  http.workspace = true
  http_client.workspace = true
  image.workspace = true
+diff --git a/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs b/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs
+index 3b71f8a..02e9189 100644
+--- a/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs
++++ b/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs
+@@ -1,6 +1,7 @@
+ pub(super) mod chips;
+ pub mod editor;
+ mod environment_selector;
++mod termview_toolbar;
+ pub mod toolbar_item;
+ 
+ #[cfg(not(target_family = "wasm"))]
+@@ -19,6 +20,7 @@ use pathfinder_geometry::vector::{Vector2F, vec2f};
+ #[cfg(feature = "voice_input")]
+ use settings::Setting;
+ use settings::ToggleableSetting;
++use termview_toolbar::pin_share;
+ #[cfg(not(target_family = "wasm"))]
+ use tokio::fs;
+ use toolbar_item::AgentToolbarItemKind;
+@@ -40,7 +42,6 @@ use warp_core::ui::theme::{AnsiColorIdentifier, Fill};
+ use warp_errors::report_error;
+ use warp_errors::report_if_error;
+ use warp_features::FeatureFlag;
+-use warp_server_auth::auth_state::AuthStateProvider;
+ #[cfg(not(target_family = "wasm"))]
+ use warp_terminal::shell::ShellLaunchData;
+ use warpui::r#async::{SpawnedFutureHandle, Timer};
+@@ -69,7 +70,6 @@ use crate::ai::blocklist::usage::usage_popover_view::{
+ };
+ use crate::ai::execution_profiles::profiles::AIExecutionProfilesModel;
+ use crate::ai::harness_availability::HarnessAvailabilityModel;
+-use crate::auth::AuthManager;
+ use crate::completer::SessionContext;
+ use crate::context_chips::display_chip::{DisplayChip, DisplayChipConfig, PromptChipShellCommand};
+ use crate::context_chips::prompt_type::PromptType;
+@@ -131,9 +131,6 @@ const FAST_FORWARD_OFF_TOOLTIP: &str = "Auto-approve all agent actions for this
+ const FAST_FORWARD_LOCKED_TOOLTIP: &str =
+     "Fast forward is always enabled for cloud agent conversations";
+ 
+-const START_REMOTE_CONTROL_TOOLTIP: &str = "Start remote control";
+-const START_REMOTE_CONTROL_LOGIN_REQUIRED_TOOLTIP: &str = "Log in to use /remote-control";
+-
+ const LIVE_REMOTE_VM_INDICATOR_TOOLTIP: &str = "Connected to a live cloud agent session. Your next prompt continues on the running remote machine.";
+ const NEW_CLOUD_VM_INDICATOR_TOOLTIP: &str = "Not connected to cloud agent. Your next prompt starts a new cloud machine to continue this conversation.";
+ 
+@@ -201,6 +198,7 @@ pub struct AgentInputFooter {
+     nld_button: ViewHandle<ActionButton>,
+     file_button: ViewHandle<ActionButton>,
+     start_remote_control_button: ViewHandle<ActionButton>,
++    copy_termview_link_button: ViewHandle<ActionButton>,
+     stop_remote_control_button: ViewHandle<ActionButton>,
+     context_window_button: ViewHandle<ActionButton>,
+     usage_button: ViewHandle<ActionButton>,
+@@ -670,9 +668,10 @@ impl AgentInputFooter {
+         );
+ 
+         let start_remote_control_button = ctx.add_typed_action_view(|_ctx| {
+-            ActionButton::new("/remote-control", RemoteControlButtonTheme)
+-                .with_icon(Icon::Phone01)
+-                .with_tooltip(START_REMOTE_CONTROL_TOOLTIP)
++            ActionButton::new("自建分享", RemoteControlButtonTheme)
++                .with_icon(Icon::Share)
++                .with_icon_ansi_color(AnsiColorIdentifier::Green)
++                .with_tooltip("分享当前终端并复制链接，访客默认只读")
+                 .with_size(cli_button_size)
+                 .with_tooltip_alignment(TooltipAlignment::Left)
+                 .on_click(|ctx| {
+@@ -680,11 +679,23 @@ impl AgentInputFooter {
+                 })
+         });
+ 
++        let copy_termview_link_button = ctx.add_typed_action_view(|_ctx| {
++            ActionButton::new("复制链接", RemoteControlButtonTheme)
++                .with_icon(Icon::Link)
++                .with_icon_ansi_color(AnsiColorIdentifier::Green)
++                .with_tooltip("正在分享此终端，再次复制邀请链接")
++                .with_size(cli_button_size)
++                .with_tooltip_alignment(TooltipAlignment::Left)
++                .on_click(|ctx| {
++                    ctx.dispatch_typed_action(AgentInputFooterAction::CopyTermViewLink);
++                })
++        });
++
+         let stop_remote_control_button = ctx.add_typed_action_view(|_ctx| {
+-            ActionButton::new("Stop sharing", RemoteControlButtonTheme)
++            ActionButton::new("停止分享", RemoteControlButtonTheme)
+                 .with_icon(Icon::StopFilled)
+                 .with_icon_ansi_color(AnsiColorIdentifier::Red)
+-                .with_tooltip("Stop sharing")
++                .with_tooltip("立即停止此终端的分享并断开访客")
+                 .with_size(cli_button_size)
+                 .with_tooltip_alignment(TooltipAlignment::Left)
+                 .on_click(|ctx| {
+@@ -850,13 +861,6 @@ impl AgentInputFooter {
+             },
+         );
+ 
+-        // Keep the remote-control chip in sync with login state so we can
+-        // disable it and swap the tooltip when the user is anonymous or
+-        // logged out.
+-        ctx.subscribe_to_model(&AuthManager::handle(ctx), |me, _, _, ctx| {
+-            me.sync_remote_control_button(ctx);
+-        });
+-
+         let prompt_for_session_settings = prompt.clone();
+         ctx.subscribe_to_model(
+             &SessionSettings::handle(ctx),
+@@ -974,6 +978,7 @@ impl AgentInputFooter {
+             rich_input_button,
+             settings_button,
+             start_remote_control_button,
++            copy_termview_link_button,
+             stop_remote_control_button,
+             install_plugin_button,
+             plugin_instructions_button,
+@@ -1612,24 +1617,7 @@ impl AgentInputFooter {
+                 #[cfg(not(feature = "voice_input"))]
+                 None
+             }
+-            AgentToolbarItemKind::ShareSession => {
+-                if is_conversation_transcript_context {
+-                    return None;
+-                }
+-                let enabled = FeatureFlag::CreatingSharedSessions.is_enabled()
+-                    && FeatureFlag::HOARemoteControl.is_enabled()
+-                    && ContextFlag::CreateSharedSession.is_enabled();
+-                if !enabled {
+-                    return None;
+-                }
+-
+-                let button = if shared_status.is_sharer() {
+-                    &self.stop_remote_control_button
+-                } else {
+-                    &self.start_remote_control_button
+-                };
+-                Some(ChildView::new(button).finish())
+-            }
++            AgentToolbarItemKind::ShareSession => self.render_termview_share(shared_status),
+             AgentToolbarItemKind::Settings => Some(ChildView::new(&self.settings_button).finish()),
+             // Handled by the available_in() guard above; included for exhaustiveness.
+             AgentToolbarItemKind::ModelSelector
+@@ -1700,12 +1688,13 @@ impl AgentInputFooter {
+         };
+ 
+         let session_settings = SessionSettings::as_ref(app);
+-        let left_items = session_settings
++        let mut left_items = session_settings
+             .cli_agent_footer_chip_selection
+             .left_items();
+-        let right_items = session_settings
++        let mut right_items = session_settings
+             .cli_agent_footer_chip_selection
+             .right_items();
++        pin_share(&mut left_items, &mut right_items);
+ 
+         let mut left_buttons = Wrap::row()
+             .with_main_axis_size(MainAxisSize::Min)
+@@ -2165,24 +2154,44 @@ impl AgentInputFooter {
+         });
+     }
+ 
+-    /// Disable the start-remote-control chip and swap its tooltip when the
+-    /// user is anonymous or logged out, since session sharing requires a
+-    /// real account.
+     fn sync_remote_control_button(&self, ctx: &mut ViewContext<Self>) {
+-        let login_required = AuthStateProvider::as_ref(ctx)
+-            .get()
+-            .is_anonymous_or_logged_out();
+-        let tooltip = if login_required {
+-            START_REMOTE_CONTROL_LOGIN_REQUIRED_TOOLTIP
++        let enabled = crate::private_share::can_publish();
++        let tooltip = if !enabled {
++            "请通过 TermView 启动器打开本地终端，加入分享的窗口不能再次分享"
++        } else if crate::private_share::origin().is_some_and(|url| url.starts_with("http://")) {
++            "本机预览 · 分享当前终端并复制链接，手机访问需先导入自建服务配置"
+         } else {
+-            START_REMOTE_CONTROL_TOOLTIP
++            "自建服务器 · 分享当前终端并复制链接，访客默认只读"
+         };
+         self.start_remote_control_button.update(ctx, |button, ctx| {
+-            button.set_disabled(login_required, ctx);
++            button.set_disabled(!enabled, ctx);
+             button.set_tooltip(Some(tooltip), ctx);
+         });
+     }
+ 
++    fn render_termview_share(&self, status: &SharedSessionStatus) -> Option<Box<dyn Element>> {
++        if status.is_viewer() || !ContextFlag::CreateSharedSession.is_enabled() {
++            return None;
++        }
++        if status.is_active_sharer() {
++            return Some(
++                Flex::row()
++                    .with_main_axis_size(MainAxisSize::Min)
++                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
++                    .with_spacing(4.)
++                    .with_child(ChildView::new(&self.copy_termview_link_button).finish())
++                    .with_child(ChildView::new(&self.stop_remote_control_button).finish())
++                    .finish(),
++            );
++        }
++        let button = if status.is_share_pending() {
++            &self.stop_remote_control_button
++        } else {
++            &self.start_remote_control_button
++        };
++        Some(ChildView::new(button).finish())
++    }
++
+     fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
+         if let Some(conversation) =
+             BlocklistAIHistoryModel::as_ref(ctx).active_conversation(self.terminal_view_id)
+@@ -2437,21 +2446,10 @@ impl AgentInputFooter {
+                 Some(stack.finish())
+             }
+             AgentToolbarItemKind::ShareSession => {
+-                if is_conversation_transcript_context {
+-                    return None;
+-                }
+-                let enabled = FeatureFlag::CreatingSharedSessions.is_enabled()
+-                    && FeatureFlag::HOARemoteControl.is_enabled()
+-                    && ContextFlag::CreateSharedSession.is_enabled();
+-                if !enabled {
++                if is_cloud_context || is_conversation_transcript_context {
+                     return None;
+                 }
+-                let button = if shared_status.is_sharer() {
+-                    &self.stop_remote_control_button
+-                } else {
+-                    &self.start_remote_control_button
+-                };
+-                Some(ChildView::new(button).finish())
++                self.render_termview_share(shared_status)
+             }
+             AgentToolbarItemKind::FastForwardToggle => FeatureFlag::FastForwardAutoexecuteButton
+                 .is_enabled()
+@@ -2537,8 +2535,9 @@ impl View for AgentInputFooter {
+         }
+ 
+         let session_settings = SessionSettings::as_ref(app);
+-        let left_items = session_settings.agent_footer_chip_selection.left_items();
+-        let right_items = session_settings.agent_footer_chip_selection.right_items();
++        let mut left_items = session_settings.agent_footer_chip_selection.left_items();
++        let mut right_items = session_settings.agent_footer_chip_selection.right_items();
++        pin_share(&mut left_items, &mut right_items);
+ 
+         let mut left_buttons = Wrap::row()
+             .with_main_axis_size(MainAxisSize::Min)
+@@ -2665,6 +2664,7 @@ pub enum AgentInputFooterAction {
+     OpenPluginUpdateInstructionsPane,
+     DismissPluginChip,
+     StartRemoteControl,
++    CopyTermViewLink,
+     StopRemoteControl,
+     OpenCodingAgentSettings,
+     /// User clicked the "Hand off to cloud" footer chip. The terminal `Input`
+@@ -2845,6 +2845,9 @@ impl TypedActionView for AgentInputFooter {
+             AgentInputFooterAction::StartRemoteControl => {
+                 ctx.emit(AgentInputFooterEvent::StartRemoteControl);
+             }
++            AgentInputFooterAction::CopyTermViewLink => {
++                ctx.emit(AgentInputFooterEvent::CopyTermViewLink);
++            }
+             AgentInputFooterAction::StopRemoteControl => {
+                 ctx.emit(AgentInputFooterEvent::StopRemoteControl);
+             }
+@@ -2907,6 +2910,7 @@ pub enum AgentInputFooterEvent {
+     /// attached to this pane.
+     ToggleFileExplorer(Option<CLIAgent>),
+     StartRemoteControl,
++    CopyTermViewLink,
+     StopRemoteControl,
+     OpenRichInput,
+     HideRichInput,
+diff --git a/app/src/ai/blocklist/agent_view/agent_input_footer/mod_tests.rs b/app/src/ai/blocklist/agent_view/agent_input_footer/mod_tests.rs
+index 4af7adf..6f85fd5 100644
+--- a/app/src/ai/blocklist/agent_view/agent_input_footer/mod_tests.rs
++++ b/app/src/ai/blocklist/agent_view/agent_input_footer/mod_tests.rs
+@@ -476,3 +476,129 @@ fn cli_footer_omits_cloud_indicator_for_shared_local_viewer() {
+         });
+     });
+ }
++
++#[test]
++fn termview_toolbar_keeps_one_share_button_in_the_cli_row() {
++    use super::AgentToolbarItemKind::*;
++    for (mut left, mut right, expected) in [
++        (
++            vec![FileAttach, VoiceInput, FileExplorer, RichInput],
++            vec![],
++            vec![
++                FileAttach,
++                VoiceInput,
++                ShareSession,
++                FileExplorer,
++                RichInput,
++            ],
++        ),
++        (
++            vec![FileAttach, ShareSession, ShareSession, RichInput],
++            vec![ShareSession, Settings],
++            vec![FileAttach, ShareSession, RichInput],
++        ),
++        (vec![], vec![ShareSession], vec![ShareSession]),
++        (vec![VoiceInput], vec![], vec![VoiceInput, ShareSession]),
++    ] {
++        pin_share(&mut left, &mut right);
++        pin_share(&mut left, &mut right);
++        assert_eq!(left, expected);
++        assert!(!right.contains(&ShareSession));
++    }
++}
++
++#[test]
++fn termview_toolbar_renders_start_copy_stop_for_the_current_pane_only() {
++    App::test((), |mut app| async move {
++        initialize_app_for_terminal_view(&mut app);
++        let terminal = add_window_with_terminal(&mut app, None);
++        terminal.update(&mut app, |view, ctx| {
++            start_cli_session(view, ctx);
++            let footer = view.input().as_ref(ctx).agent_input_footer().as_ref(ctx);
++            let start = footer.start_remote_control_button.id();
++            let copy = footer.copy_termview_link_button.id();
++            let stop = footer.stop_remote_control_button.id();
++            assert_eq!(
++                footer.start_remote_control_button.as_ref(ctx).is_disabled(),
++                !crate::private_share::can_publish()
++            );
++            for (status, expected) in [
++                (SharedSessionStatus::NotShared, vec![start]),
++                (SharedSessionStatus::SharePending, vec![stop]),
++                (SharedSessionStatus::ActiveSharer, vec![copy, stop]),
++                (SharedSessionStatus::reader(), vec![]),
++                (SharedSessionStatus::executor(), vec![]),
++                (SharedSessionStatus::NotShared, vec![start]),
++            ] {
++                view.model.lock().set_shared_session_status(status);
++                let actual: Vec<_> = rendered_cli_footer_child_ids(view, ctx)
++                    .into_iter()
++                    .filter(|id| [start, copy, stop].contains(id))
++                    .collect();
++                assert_eq!(actual, expected);
++            }
++        });
++    });
++}
++
++#[test]
++fn termview_toolbar_dispatches_current_block_copy_and_stop() {
++    use crate::terminal::shared_session::{SharedSessionScrollbackType, manager::Manager};
++    use crate::terminal::view::Event as TerminalEvent;
++    use session_sharing_protocol::common::SessionId;
++    use std::{cell::RefCell, rc::Rc};
++    // This test uses WarpUI's in-memory test window and clipboard. The
++    // fixture's loopback origin is deliberately not a running relay.
++    if !crate::private_share::can_publish() {
++        return;
++    }
++    App::test((), |mut app| async move {
++        initialize_app_for_terminal_view(&mut app);
++        app.add_singleton_model(Manager::new);
++        app.add_singleton_model(|_| crate::workspace::ToastStack);
++        let terminal = add_window_with_terminal(&mut app, None);
++        terminal.update(&mut app, |view, ctx| start_cli_session(view, ctx));
++        let footer = terminal.read(&app, |view, ctx| {
++            view.input().as_ref(ctx).agent_input_footer().clone()
++        });
++        let events = Rc::new(RefCell::new(Vec::new()));
++        let log = events.clone();
++        app.update(|ctx| {
++            ctx.subscribe_to_view(&terminal, move |_, event: &TerminalEvent, _| match event {
++                TerminalEvent::StartSharingCurrentSession {
++                    scrollback_type, ..
++                } => {
++                    assert!(matches!(scrollback_type, SharedSessionScrollbackType::None));
++                    log.borrow_mut().push("start");
++                }
++                TerminalEvent::StopSharingCurrentSession { .. } => log.borrow_mut().push("stop"),
++                _ => {}
++            });
++        });
++        for _ in 0..2 {
++            footer.update(&mut app, |footer, ctx| {
++                footer.handle_action(&AgentInputFooterAction::StartRemoteControl, ctx)
++            });
++        }
++        assert_eq!(&*events.borrow(), &["start"]);
++        let sid = SessionId::new();
++        terminal.update(&mut app, |view, ctx| {
++            let window_id = ctx.window_id();
++            view.model
++                .lock()
++                .set_shared_session_status(SharedSessionStatus::ActiveSharer);
++            Manager::handle(ctx).update(ctx, |manager, ctx| {
++                manager.started_share(terminal.downgrade(), sid, window_id, ctx)
++            });
++        });
++        footer.update(&mut app, |footer, ctx| {
++            footer.handle_action(&AgentInputFooterAction::CopyTermViewLink, ctx)
++        });
++        let text = terminal.update(&mut app, |_, ctx| ctx.clipboard().read().plain_text);
++        assert!(text.contains(&format!("/session/{sid}#k=")));
++        footer.update(&mut app, |footer, ctx| {
++            footer.handle_action(&AgentInputFooterAction::StopRemoteControl, ctx)
++        });
++        assert_eq!(&*events.borrow(), &["start", "stop"]);
++    });
++}
+diff --git a/app/src/ai/blocklist/agent_view/agent_input_footer/termview_toolbar.rs b/app/src/ai/blocklist/agent_view/agent_input_footer/termview_toolbar.rs
+new file mode 100644
+index 0000000..539dd25
+--- /dev/null
++++ b/app/src/ai/blocklist/agent_view/agent_input_footer/termview_toolbar.rs
+@@ -0,0 +1,17 @@
++use super::AgentToolbarItemKind;
++
++/// The private share control is pinned on the left, even for existing custom
++/// toolbar preferences. Never persist this change into the user's layout.
++pub(super) fn pin_share(
++    left: &mut Vec<AgentToolbarItemKind>,
++    right: &mut Vec<AgentToolbarItemKind>,
++) {
++    use AgentToolbarItemKind::{FileExplorer, RichInput, ShareSession};
++    left.retain(|item| !matches!(item, ShareSession));
++    right.retain(|item| !matches!(item, ShareSession));
++    let index = left
++        .iter()
++        .position(|item| matches!(item, FileExplorer | RichInput))
++        .unwrap_or(left.len());
++    left.insert(index, ShareSession);
++}
+diff --git a/app/src/ai/blocklist/agent_view/agent_input_footer/toolbar_item.rs b/app/src/ai/blocklist/agent_view/agent_input_footer/toolbar_item.rs
+index a88a863..003a8b0 100644
+--- a/app/src/ai/blocklist/agent_view/agent_input_footer/toolbar_item.rs
++++ b/app/src/ai/blocklist/agent_view/agent_input_footer/toolbar_item.rs
+@@ -132,7 +132,7 @@ impl AgentToolbarItemKind {
+             Self::UsageSummary => "Conversation Usage",
+             Self::FileExplorer => "File Explorer",
+             Self::RichInput => "Rich Input",
+-            Self::ShareSession => "/remote-control",
++            Self::ShareSession => "自建分享",
+             Self::Settings => "Settings",
+             Self::FastForwardToggle => "Fast Forward",
+             Self::HandoffToCloud => "Hand off to cloud",
+@@ -150,7 +150,7 @@ impl AgentToolbarItemKind {
+             Self::UsageSummary => Some(Icon::PieChart),
+             Self::FileExplorer => Some(Icon::FileCopy),
+             Self::RichInput => Some(Icon::TextInput),
+-            Self::ShareSession => Some(Icon::Phone01),
++            Self::ShareSession => Some(Icon::Share),
+             Self::Settings => Some(Icon::Settings),
+             Self::FastForwardToggle => Some(Icon::FastForward),
+             // The bundled `upload-cloud-01.svg` (cloud-with-upward-arrow) is the
 diff --git a/app/src/bin/oss.rs b/app/src/bin/oss.rs
 index c3bd6da..7e24ab5 100644
 --- a/app/src/bin/oss.rs
@@ -135,12 +589,24 @@ index b2ae6c8..2c62aca 100644
              return;
          }
  
+diff --git a/app/src/pane_group/mod_tests.rs b/app/src/pane_group/mod_tests.rs
+index 337c3c3..d55bb50 100644
+--- a/app/src/pane_group/mod_tests.rs
++++ b/app/src/pane_group/mod_tests.rs
+@@ -22,6 +22,7 @@ use session_sharing_protocol::common::SessionId;
+ use shared_session::permissions_manager::SessionPermissionsManager;
+ use uuid::Uuid;
+ use warp_features::FeatureFlag;
++use warp_server_auth::auth_state::AuthStateProvider;
+ use warp_server_auth::user::TEST_USER_UID;
+ use warp_server_client::HttpStatusError;
+ use warp_server_client::base_client::TEAM_UID_HEADER;
 diff --git a/app/src/private_share.rs b/app/src/private_share.rs
 new file mode 100644
-index 0000000..2a6b759
+index 0000000..4aaf7dd
 --- /dev/null
 +++ b/app/src/private_share.rs
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,193 @@
 +use anyhow::{Context, Result};
 +#[cfg(not(target_family = "wasm"))]
 +use hmac::{Hmac, Mac};
@@ -256,6 +722,84 @@ index 0000000..2a6b759
 +        access_token: Some(proof(&format!("read:{id}")).context("Missing invitation")?),
 +    })
 +}
++
++// A browser viewer owns one terminal. Keep the native model weak, so closing a
++// tab or a session never leaves an input destination alive.
++#[cfg(target_family = "wasm")]
++pub(crate) mod browser {
++    use crate::terminal::TerminalModel;
++    use parking_lot::FairMutex;
++    use std::cell::{Cell, RefCell};
++    use std::sync::{Arc, Weak};
++    use warp_terminal::model::escape_sequences::KeystrokeWithDetails;
++    use warpui_core::keymap::Keystroke;
++    use wasm_bindgen::prelude::wasm_bindgen;
++
++    thread_local! {
++        static VIEWER: RefCell<Weak<FairMutex<TerminalModel>>> = RefCell::new(Weak::new());
++        static CARET: Cell<[f32; 4]> = const { Cell::new([0.; 4]) };
++    }
++
++    pub(crate) fn attach(model: &Arc<FairMutex<TerminalModel>>) {
++        VIEWER.with(|target| target.replace(Arc::downgrade(model)));
++        CARET.with(|rect| rect.set([0.; 4]));
++    }
++
++    pub(crate) fn note_caret(x: f32, y: f32, width: f32, height: f32) {
++        CARET.with(|rect| rect.set([x, y, width, height]));
++    }
++
++    #[wasm_bindgen]
++    pub fn termview_caret() -> Vec<f32> {
++        CARET.with(|rect| rect.get().to_vec())
++    }
++
++    // Use the same encoder as Warp's TUI and the same shared-session sender as
++    // the desktop. The browser supplies committed text or a key, never both.
++    #[wasm_bindgen]
++    pub fn termview_key(key: &str, text: &str, modifiers: u8, paste: bool) -> bool {
++        let Some(target) = VIEWER.with(|target| target.borrow().upgrade()) else {
++            return false;
++        };
++        let Some(mut model) = target.try_lock() else {
++            return false;
++        };
++        if !model.shared_session_status().is_executor()
++            || model.is_read_only()
++            || !model.is_alt_screen_active() && !model.block_list().active_block().is_active_and_long_running()
++        {
++            return false;
++        }
++        let bytes = if key.is_empty() {
++            if paste && model.needs_bracketed_paste() {
++                format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
++            } else {
++                text.as_bytes().to_vec()
++            }
++        } else {
++            let keystroke = Keystroke {
++                key: key.to_string(),
++                ctrl: modifiers & 1 != 0,
++                alt: modifiers & 2 != 0,
++                shift: modifiers & 4 != 0,
++                ..Keystroke::default()
++            };
++            let Some(bytes) = (KeystrokeWithDetails {
++                keystroke: &keystroke,
++                key_without_modifiers: Some(key),
++                chars: (!text.is_empty()).then_some(text),
++            }).to_pty_bytes(&*model) else {
++                return false;
++            };
++            bytes
++        };
++        if bytes.is_empty() || bytes.len() > 65536 {
++            return false;
++        }
++        model.send_write_to_pty_events_for_shared_session(bytes);
++        true
++    }
++}
 diff --git a/app/src/root_view.rs b/app/src/root_view.rs
 index fba453d..a8e8cc5 100644
 --- a/app/src/root_view.rs
@@ -287,6 +831,53 @@ index fba453d..a8e8cc5 100644
          } else if !self
              .auth_onboarding_state
              .retarget_pending_workspace_for_shared_session(*session_id)
+diff --git a/app/src/terminal/alt_screen/alt_screen_element.rs b/app/src/terminal/alt_screen/alt_screen_element.rs
+index 003a2fe..ef2cd97 100644
+--- a/app/src/terminal/alt_screen/alt_screen_element.rs
++++ b/app/src/terminal/alt_screen/alt_screen_element.rs
+@@ -727,6 +727,15 @@ impl Element for AltScreenElement {
+         .min(grid.visible_rows() as f64);
+         let adjusted_grid_origin = origin - self.vertical_scroll_pixels();
+         let cursor_visible = model.alt_screen().is_mode_set(TermMode::SHOW_CURSOR);
++        #[cfg(target_family = "wasm")]
++        if !cursor_visible {
++            let point = grid.cursor_render_point();
++            crate::private_share::browser::note_caret(
++                adjusted_grid_origin.x() + padding_x.as_f32() + point.col as f32 * cell_size.x(),
++                adjusted_grid_origin.y() + point.row as f32 * cell_size.y(),
++                cell_size.x(), cell_size.y(),
++            );
++        }
+         grid_renderer::render_grid(
+             grid,
+             start_row.floor() as usize,
+diff --git a/app/src/terminal/grid_renderer.rs b/app/src/terminal/grid_renderer.rs
+index c1bd539..c6f6359 100644
+--- a/app/src/terminal/grid_renderer.rs
++++ b/app/src/terminal/grid_renderer.rs
+@@ -2438,6 +2438,10 @@ pub fn render_cursor(
+         grid_render_params.font_size * DEFAULT_UI_LINE_HEIGHT_RATIO,
+     );
+ 
++    #[cfg(target_family = "wasm")]
++    crate::private_share::browser::note_caret(
++        cursor_top_origin.x(), cursor_top_origin.y(), cell_width, cursor_block_size.y(),
++    );
+     ctx.position_cache.cache_position_indefinitely(
+         format!("terminal_view:cursor_{terminal_view_id}"),
+         RectF::new(cursor_top_origin, cursor_block_size),
+diff --git a/app/src/terminal/input.rs b/app/src/terminal/input.rs
+index da2c779..35a9ae6 100644
+--- a/app/src/terminal/input.rs
++++ b/app/src/terminal/input.rs
+@@ -2978,6 +2978,7 @@ impl Input {
+                     me.select_image(ctx);
+                 }
+                 AgentInputFooterEvent::StartRemoteControl
++                | AgentInputFooterEvent::CopyTermViewLink
+                 | AgentInputFooterEvent::StopRemoteControl => {
+                     // Handled by UseAgentToolbar's subscription, not here.
+                 }
 diff --git a/app/src/terminal/model/alt_screen.rs b/app/src/terminal/model/alt_screen.rs
 index 0d02b2f..b508342 100644
 --- a/app/src/terminal/model/alt_screen.rs
@@ -332,7 +923,7 @@ index 0d02b2f..b508342 100644
          self.grid_handler.bounds_to_string(
              Point::new(0, 0),
 diff --git a/app/src/terminal/shared_session/mod.rs b/app/src/terminal/shared_session/mod.rs
-index 700c4de..8446be2 100644
+index 700c4de..e47f60d 100644
 --- a/app/src/terminal/shared_session/mod.rs
 +++ b/app/src/terminal/shared_session/mod.rs
 @@ -3,8 +3,7 @@ use instant::Duration;
@@ -345,6 +936,15 @@ index 700c4de..8446be2 100644
  use warpui::keymap::ContextPredicate;
  use warpui::{AppContext, WindowId, id};
  
+@@ -33,7 +32,7 @@ pub use tests::MAX_BYTES_SHAREABLE;
+ use warp_terminal::model::BlockIndex;
+ 
+ /// The toast copy when copying a shared session link.
+-pub const COPY_LINK_TEXT: &str = "Sharing link copied";
++pub const COPY_LINK_TEXT: &str = "自建分享链接已复制";
+ 
+ /// Throttle period for selection updates. We throttle instead of debounce because we want
+ /// to send selections even when it updates fast, so it appears live.
 @@ -337,36 +336,11 @@ pub fn join_native_intent(session_id: &SessionId) -> String {
  
  /// Returns the link to join a shared session.
@@ -756,8 +1356,21 @@ index 84b3665..bdc99c8 100644
      }
  
      fn process_websocket_message(&mut self, message: Message, ctx: &mut ModelContext<Self>) {
+diff --git a/app/src/terminal/shared_session/viewer/terminal_manager.rs b/app/src/terminal/shared_session/viewer/terminal_manager.rs
+index fc2c5d9..769b2ed 100644
+--- a/app/src/terminal/shared_session/viewer/terminal_manager.rs
++++ b/app/src/terminal/shared_session/viewer/terminal_manager.rs
+@@ -542,6 +542,8 @@ impl TerminalManager {
+         // Whenever the user writes to a long-running command (e.g. ctrl-c or typing), those bytes
+         // are sent from the terminal view through this channel to the network.
+         let (write_to_pty_events_tx, write_to_pty_events_rx) = async_channel::unbounded();
++        #[cfg(target_family = "wasm")]
++        crate::private_share::browser::attach(&self.model);
+         self.model
+             .lock()
+             .set_write_to_pty_events_for_shared_session_tx(write_to_pty_events_tx);
 diff --git a/app/src/terminal/view/init.rs b/app/src/terminal/view/init.rs
-index 149a9a8..0bfac07 100644
+index 149a9a8..3738998 100644
 --- a/app/src/terminal/view/init.rs
 +++ b/app/src/terminal/view/init.rs
 @@ -931,7 +931,7 @@ pub fn init(app: &mut AppContext) {
@@ -765,7 +1378,7 @@ index 149a9a8..0bfac07 100644
          EditableBinding::new(
              "terminal:share_current_session",
 -            "Share current session",
-+            "Share current session · TermView 自建分享",
++            "TermView 自建分享 · Share current session",
              TerminalAction::OpenShareSessionModal {
                  source: SharedSessionActionSource::CommandPalette,
              },
@@ -803,7 +1416,7 @@ index 846d95e..db6daef 100644
                      .into_item(),
              );
 diff --git a/app/src/terminal/view/shared_session/view_impl.rs b/app/src/terminal/view/shared_session/view_impl.rs
-index cae0b48..5e69369 100644
+index cae0b48..c9dc322 100644
 --- a/app/src/terminal/view/shared_session/view_impl.rs
 +++ b/app/src/terminal/view/shared_session/view_impl.rs
 @@ -584,6 +584,15 @@ impl TerminalView {
@@ -822,7 +1435,27 @@ index cae0b48..5e69369 100644
          // We should only be attempting to share a session
          // if it is bootstrapped.
          //
-@@ -684,8 +693,6 @@ impl TerminalView {
+@@ -643,6 +652,9 @@ impl TerminalView {
+     }
+ 
+     pub(crate) fn notify_shared_session_link_changed(&mut self, ctx: &mut ViewContext<Self>) {
++        self.use_agent_footer.update(ctx, |footer, ctx| {
++            footer.notify_and_notify_children(ctx);
++        });
+         self.pane_configuration.update(ctx, |pane_config, ctx| {
+             pane_config.notify_shared_session_link_changed(ctx);
+         });
+@@ -673,6 +685,9 @@ impl TerminalView {
+ 
+         self.shared_session = Some(adapter);
+         self.reset_sharer_inactivity_timer(ctx);
++        self.use_agent_footer.update(ctx, |footer, ctx| {
++            footer.notify_and_notify_children(ctx);
++        });
+         self.input.update(ctx, |input, _| {
+             input.set_shared_session_presence_manager(presence_manager);
+         });
+@@ -684,8 +699,6 @@ impl TerminalView {
              started_at,
              ctx,
          );
@@ -831,7 +1464,7 @@ index cae0b48..5e69369 100644
  
          self.pane_configuration.update(ctx, |pane_config, ctx| {
              pane_config.refresh_pane_header_overflow_menu_items(ctx);
-@@ -697,9 +704,6 @@ impl TerminalView {
+@@ -697,9 +710,6 @@ impl TerminalView {
                  }),
                  ctx,
              );
@@ -841,6 +1474,71 @@ index cae0b48..5e69369 100644
              pane_config.notify_header_content_changed(ctx);
          });
  
+@@ -861,6 +871,9 @@ impl TerminalView {
+     /// Clear the presence manager and handle any UI necessary on shared session end.
+     /// Applies to both sharer and viewer when the session sharing ends.
+     pub fn on_session_share_ended(&mut self, ctx: &mut ViewContext<Self>) {
++        self.use_agent_footer.update(ctx, |footer, ctx| {
++            footer.notify_and_notify_children(ctx);
++        });
+         let viewed_ambient_task_id = self.ambient_agent_task_id_for_details_panel(ctx);
+         let handoff_continuation_state = self.cloud_conversation_continuation_ui_state(ctx);
+         let should_insert_legacy_tombstone = {
+diff --git a/app/src/terminal/view/use_agent_footer/mod.rs b/app/src/terminal/view/use_agent_footer/mod.rs
+index edc8dcc..7a295e9 100644
+--- a/app/src/terminal/view/use_agent_footer/mod.rs
++++ b/app/src/terminal/view/use_agent_footer/mod.rs
+@@ -249,8 +249,20 @@ impl TerminalView {
+                 self.toggle_file_tree(source, *cli_agent, ctx);
+             }
+             UseAgentToolbarEvent::StartRemoteControl { scrollback_type } => {
+-                self.auto_stop_sharing_on_cli_end =
+-                    *scrollback_type == SharedSessionScrollbackType::None;
++                if self
++                    .model
++                    .lock()
++                    .shared_session_status()
++                    .is_sharer_or_viewer()
++                {
++                    return;
++                }
++                // Outside an active CLI, let the user choose how much history to share.
++                if *scrollback_type == SharedSessionScrollbackType::All {
++                    self.open_share_session_modal(SharedSessionActionSource::FooterChip, ctx);
++                    return;
++                }
++                self.auto_stop_sharing_on_cli_end = true;
+                 let source = SharedSessionSource::user(
+                     self.active_conversation_task_id(ctx).map(|t| t.to_string()),
+                 );
+@@ -262,6 +274,9 @@ impl TerminalView {
+                     ctx,
+                 );
+             }
++            UseAgentToolbarEvent::CopyTermViewLink => {
++                self.copy_shared_session_link(SharedSessionActionSource::FooterChip, ctx);
++            }
+             UseAgentToolbarEvent::StopRemoteControl => {
+                 self.auto_stop_sharing_on_cli_end = false;
+                 self.stop_sharing_session(SharedSessionActionSource::FooterChip, ctx);
+@@ -1272,6 +1287,9 @@ impl UseAgentToolbar {
+                 };
+                 ctx.emit(UseAgentToolbarEvent::StartRemoteControl { scrollback_type });
+             }
++            AgentInputFooterEvent::CopyTermViewLink => {
++                ctx.emit(UseAgentToolbarEvent::CopyTermViewLink);
++            }
+             AgentInputFooterEvent::StopRemoteControl => {
+                 ctx.emit(UseAgentToolbarEvent::StopRemoteControl);
+             }
+@@ -1375,6 +1393,7 @@ pub enum UseAgentToolbarEvent {
+     StartRemoteControl {
+         scrollback_type: SharedSessionScrollbackType,
+     },
++    CopyTermViewLink,
+     /// Stop remote control (stop the active shared session).
+     StopRemoteControl,
+     /// Open the rich input editor for composing a prompt.
 diff --git a/app/src/uri/web_intent_parser.rs b/app/src/uri/web_intent_parser.rs
 index 853a1a9..5a20a0a 100644
 --- a/app/src/uri/web_intent_parser.rs
@@ -873,15 +1571,21 @@ index 853a1a9..5a20a0a 100644
  
          let segments = url
 diff --git a/app/src/workspace/view.rs b/app/src/workspace/view.rs
-index b7d27d1..70a9504 100644
+index b7d27d1..d251ce2 100644
 --- a/app/src/workspace/view.rs
 +++ b/app/src/workspace/view.rs
-@@ -4800,7 +4800,7 @@ impl Workspace {
+@@ -4800,7 +4800,13 @@ impl Workspace {
          ));
  
          self.toast_stack.update(ctx, |toast_stack, ctx| {
 -            let toast = DismissibleToast::default("Remote control link copied.".to_string());
-+            let toast = DismissibleToast::default("TermView 链接已复制 · 访客默认只读".to_string());
++            let message =
++                if crate::private_share::origin().is_some_and(|url| url.starts_with("http://")) {
++                    "本机预览链接已复制 · 仅本机可打开"
++                } else {
++                    "自建分享链接已复制 · 访客默认只读"
++                };
++            let toast = DismissibleToast::default(message.to_string());
              toast_stack.add_ephemeral_toast(toast, ctx);
          });
      }

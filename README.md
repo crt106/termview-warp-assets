@@ -1,6 +1,6 @@
 # TermView Warp 网页渲染资源
 
-这里存放自建分享网页所用的 Warp OSS WebAssembly 渲染程序和字体。构建版本为 0.2.0，沿用至 0.2.2 客户端。资源包独立于终端连接。下载这些文件无需登录，仓库不接收会话、邀请或服务器配置。
+这里存放自建分享网页所用的 Warp OSS WebAssembly 渲染程序和字体。基于固定的 Warp OSS 版本，包含 TermView 的原生按键编码和光标定位改动。资源包独立于终端连接。下载这些文件无需登录，仓库不接收会话、邀请或服务器配置。
 
 ## 源码与许可
 
@@ -8,7 +8,7 @@ Warp OSS 版权所有 © 2020–2026 Denver Technologies, Inc.，本项目为独
 
 ## 构建
 
-在 Windows x64 的 Visual Studio 2022 开发者 PowerShell 中使用 Git、Git LFS、Python 3.11+ 与 fonttools、brotli，安装 Rust 1.100.1、wasm32-unknown-unknown、wasm-bindgen-cli 0.2.217、CMake、Ninja、LLVM libclang、protoc 与 Zig 0.14.1。准备约 50 GB 空间。在 source 目录运行以下命令。
+在 Windows x64 的 Visual Studio 2022 开发者 PowerShell 中使用 Git、Git LFS、Python 3.11+ 与 fonttools、brotli，安装 Rust 1.100.1、wasm32-unknown-unknown、wasm-bindgen-cli 0.2.117、CMake、Ninja、LLVM libclang、protoc 与 Zig 0.14.1。准备约 50 GB 空间。在 source 目录运行以下命令。
 
 ```powershell
 pwsh -File windows/build-web.ps1
