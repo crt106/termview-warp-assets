@@ -23,7 +23,7 @@ index b272ba6..b716bfe 100644
  http_client.workspace = true
  image.workspace = true
 diff --git a/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs b/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs
-index 3b71f8a..02e9189 100644
+index 3b71f8a..e160853 100644
 --- a/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs
 +++ b/app/src/ai/blocklist/agent_view/agent_input_footer/mod.rs
 @@ -1,6 +1,7 @@
@@ -86,7 +86,7 @@ index 3b71f8a..02e9189 100644
 +            ActionButton::new("自建分享", RemoteControlButtonTheme)
 +                .with_icon(Icon::Share)
 +                .with_icon_ansi_color(AnsiColorIdentifier::Green)
-+                .with_tooltip("分享当前终端并复制链接，访客默认只读")
++                .with_tooltip("分享当前终端并复制链接，持有链接即可操作，直到停止分享")
                  .with_size(cli_button_size)
                  .with_tooltip_alignment(TooltipAlignment::Left)
                  .on_click(|ctx| {
@@ -98,7 +98,7 @@ index 3b71f8a..02e9189 100644
 +            ActionButton::new("复制链接", RemoteControlButtonTheme)
 +                .with_icon(Icon::Link)
 +                .with_icon_ansi_color(AnsiColorIdentifier::Green)
-+                .with_tooltip("正在分享此终端，再次复制邀请链接")
++                .with_tooltip("再次复制可操作此终端的分享链接")
 +                .with_size(cli_button_size)
 +                .with_tooltip_alignment(TooltipAlignment::Left)
 +                .on_click(|ctx| {
@@ -200,7 +200,7 @@ index 3b71f8a..02e9189 100644
 +            "本机预览 · 分享当前终端并复制链接，手机访问需先导入自建服务配置"
          } else {
 -            START_REMOTE_CONTROL_TOOLTIP
-+            "自建服务器 · 分享当前终端并复制链接，访客默认只读"
++            "自建服务器 · 持有链接即可操作终端，直到停止分享"
          };
          self.start_remote_control_button.update(ctx, |button, ctx| {
 -            button.set_disabled(login_required, ctx);
@@ -603,10 +603,10 @@ index 337c3c3..d55bb50 100644
  use warp_server_client::base_client::TEAM_UID_HEADER;
 diff --git a/app/src/private_share.rs b/app/src/private_share.rs
 new file mode 100644
-index 0000000..4aaf7dd
+index 0000000..215201a
 --- /dev/null
 +++ b/app/src/private_share.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,253 @@
 +use anyhow::{Context, Result};
 +#[cfg(not(target_family = "wasm"))]
 +use hmac::{Hmac, Mac};
@@ -689,7 +689,14 @@ index 0000000..4aaf7dd
 +}
 +
 +pub fn can_publish() -> bool {
-+    origin().is_some() && proof("publish:v1").is_some()
++    #[cfg(not(target_family = "wasm"))]
++    {
++        PROFILE.as_ref().is_some_and(|p| p.session.is_none())
++    }
++    #[cfg(target_family = "wasm")]
++    {
++        false
++    }
 +}
 +
 +pub fn endpoint(path: &str) -> Option<String> {
@@ -704,7 +711,8 @@ index 0000000..4aaf7dd
 +    Some(format!(
 +        "{}/session/{id}#k={}",
 +        origin()?,
-+        proof(&format!("read:{id}"))?
++        // Previously issued read-only invitations must never gain control.
++        proof(&format!("control:v1:{id}"))?
 +    ))
 +}
 +
@@ -738,6 +746,58 @@ index 0000000..4aaf7dd
 +    thread_local! {
 +        static VIEWER: RefCell<Weak<FairMutex<TerminalModel>>> = RefCell::new(Weak::new());
 +        static CARET: Cell<[f32; 4]> = const { Cell::new([0.; 4]) };
++        static SCROLL: RefCell<Option<async_channel::Sender<(f32, f32, bool)>>> = const { RefCell::new(None) };
++        // The grid and its view are recreated independently on each layout.
++        // Retain a bottom anchor across window, keyboard and sharer resizes.
++        static ALT_VIEWPORT: Cell<(f64, f64, bool)> = const { Cell::new((0., 0., true)) };
++    }
++
++    pub(crate) fn scroll_stream() -> async_channel::Receiver<(f32, f32, bool)> {
++        let (tx, rx) = async_channel::bounded(64);
++        SCROLL.with(|slot| slot.replace(Some(tx)));
++        ALT_VIEWPORT.with(|v| v.set((0., 0., true)));
++        rx
++    }
++
++    // View navigation never goes through the terminal key encoder or the PTY.
++    #[wasm_bindgen]
++    pub fn termview_scroll(dx: f32, dy: f32, bottom: bool) {
++        if dx.is_finite() && dy.is_finite() {
++            SCROLL.with(|slot| {
++                if let Some(tx) = slot.borrow().as_ref() {
++                    let _ = tx.try_send((dx, dy, bottom));
++                }
++            });
++        }
++    }
++
++    pub(crate) fn layout_alt(max: f64) -> f64 {
++        ALT_VIEWPORT.with(|v| {
++            let (top, _, follow) = v.get();
++            let top = if follow { max } else { top.min(max) };
++            v.set((top, max, follow));
++            top
++        })
++    }
++
++    pub(crate) fn set_alt_top(top: f64) -> f64 {
++        ALT_VIEWPORT.with(|v| {
++            let (_, max, _) = v.get();
++            let top = top.clamp(0., max);
++            v.set((top, max, top >= max));
++            top
++        })
++    }
++
++    pub(crate) fn pan_alt(lines: f64, bottom: bool) -> f64 {
++        let (top, max, _) = ALT_VIEWPORT.with(Cell::get);
++        set_alt_top(if bottom { max } else { top + lines })
++    }
++
++    #[wasm_bindgen]
++    pub fn termview_scroll_info() -> Vec<f32> {
++        let (top, max, _) = ALT_VIEWPORT.with(Cell::get);
++        vec![top as f32, max as f32]
 +    }
 +
 +    pub(crate) fn attach(model: &Arc<FairMutex<TerminalModel>>) {
@@ -832,10 +892,28 @@ index fba453d..a8e8cc5 100644
              .auth_onboarding_state
              .retarget_pending_workspace_for_shared_session(*session_id)
 diff --git a/app/src/terminal/alt_screen/alt_screen_element.rs b/app/src/terminal/alt_screen/alt_screen_element.rs
-index 003a2fe..ef2cd97 100644
+index 003a2fe..78a6047 100644
 --- a/app/src/terminal/alt_screen/alt_screen_element.rs
 +++ b/app/src/terminal/alt_screen/alt_screen_element.rs
-@@ -727,6 +727,15 @@ impl Element for AltScreenElement {
+@@ -664,10 +664,16 @@ impl Element for AltScreenElement {
+     fn after_layout(&mut self, ctx: &mut AfterLayoutContext, app: &AppContext) {
+         let size = self.size.expect("Size should be set in `layout()`");
+         self.visible_lines = Some(size.y().into_pixels().to_lines(self.line_height()).floor());
+-        self.max_scroll_top = Some(self.total_lines() - self.visible_lines.unwrap());
++        self.max_scroll_top = Some((self.total_lines() - self.visible_lines.unwrap()).max(Lines::zero()));
+         // After resizing the window to be larger, the max_scroll_top could have decreased,
+         // so we need to make sure scroll_top is in bounds.
+         self.scroll_top = self.scroll_top.min(self.max_scroll_top.unwrap());
++        #[cfg(target_family = "wasm")]
++        {
++            self.scroll_top = crate::private_share::browser::layout_alt(
++                self.max_scroll_top.unwrap().as_f64(),
++            ).into_lines();
++        }
+ 
+         // We want to make sure to call after_layout on each of the elements that were actually laid out.
+         if let Some(cli_subagent_view) = &mut self.cli_subagent_view
+@@ -727,6 +733,15 @@ impl Element for AltScreenElement {
          .min(grid.visible_rows() as f64);
          let adjusted_grid_origin = origin - self.vertical_scroll_pixels();
          let cursor_visible = model.alt_screen().is_mode_set(TermMode::SHOW_CURSOR);
@@ -851,6 +929,15 @@ index 003a2fe..ef2cd97 100644
          grid_renderer::render_grid(
              grid,
              start_row.floor() as usize,
+@@ -1019,6 +1034,8 @@ impl ScrollableElement for AltScreenElement {
+         self.scroll_top = (self.scroll_top - delta.to_lines(self.line_height()))
+             .max(Lines::zero())
+             .min(self.max_scroll_top.unwrap());
++        #[cfg(target_family = "wasm")]
++        crate::private_share::browser::set_alt_top(self.scroll_top.as_f64());
+         ctx.dispatch_typed_action(TerminalAction::SharedSessionViewerAltScroll {
+             new_scroll_top: self.scroll_top,
+         });
 diff --git a/app/src/terminal/grid_renderer.rs b/app/src/terminal/grid_renderer.rs
 index c1bd539..c6f6359 100644
 --- a/app/src/terminal/grid_renderer.rs
@@ -922,6 +1009,22 @@ index 0d02b2f..b508342 100644
      pub fn output_to_string(&self) -> String {
          self.grid_handler.bounds_to_string(
              Point::new(0, 0),
+diff --git a/app/src/terminal/model/terminal_model.rs b/app/src/terminal/model/terminal_model.rs
+index a1acb21..128c189 100644
+--- a/app/src/terminal/model/terminal_model.rs
++++ b/app/src/terminal/model/terminal_model.rs
+@@ -2216,6 +2216,11 @@ impl TerminalModel {
+             return;
+         }
+ 
++        // Opening another full-screen program starts at its input row even
++        // if the viewer was reading near the top of the previous program.
++        #[cfg(target_family = "wasm")]
++        crate::private_share::browser::pan_alt(0., true);
++
+         // Set alt screen cursor to the current primary screen cursor.
+         let block_list_cursor = self
+             .block_list
 diff --git a/app/src/terminal/shared_session/mod.rs b/app/src/terminal/shared_session/mod.rs
 index 700c4de..e47f60d 100644
 --- a/app/src/terminal/shared_session/mod.rs
@@ -1048,7 +1151,7 @@ index 1c78982..68c453f 100644
  
  pub struct ShareSessionModal {
 diff --git a/app/src/terminal/shared_session/sharer/network.rs b/app/src/terminal/shared_session/sharer/network.rs
-index b56b89c..382596e 100644
+index b56b89c..9232010 100644
 --- a/app/src/terminal/shared_session/sharer/network.rs
 +++ b/app/src/terminal/shared_session/sharer/network.rs
 @@ -20,6 +20,8 @@ use futures_util::stream::AbortHandle;
@@ -1210,6 +1313,49 @@ index b56b89c..382596e 100644
                      let payload = spawner
                          .spawn(move |network, _| {
                              let latest_block_id =
+@@ -1865,11 +1853,11 @@ impl Network {
+     }
+ 
+     fn send_ordered_terminal_event_message(&mut self, event_type: OrderedTerminalEventType) {
+-        // If this send is going to exceed the max number of shareable bytes,
+-        // let's just end the session.
++        // TermView limits the initial snapshot, individual frames and the
++        // relay's rolling history. Lifetime traffic isn't retained in memory.
+         let num_bytes = event_type.num_bytes();
+         self.num_bytes_shared = self.num_bytes_shared.add(num_bytes).unwrap_or(Byte::MAX);
+-        if self.num_bytes_shared > self.max_session_size {
++        if self.num_bytes_shared > self.max_session_size && !crate::private_share::can_publish() {
+             sharer_info!(self, "Stopping shared session because max bytes exceeded.");
+             self.end_session(SessionEndedReason::ExceededSizeLimit);
+             return;
+diff --git a/app/src/terminal/shared_session/viewer/event_loop.rs b/app/src/terminal/shared_session/viewer/event_loop.rs
+index 4c226fa..42b0593 100644
+--- a/app/src/terminal/shared_session/viewer/event_loop.rs
++++ b/app/src/terminal/shared_session/viewer/event_loop.rs
+@@ -86,6 +86,23 @@ impl EventLoop {
+         remote_update_guard: RemoteUpdateGuard,
+         ctx: &mut ModelContext<Self>,
+     ) -> Self {
++        #[cfg(target_family = "wasm")]
++        {
++            // Restore at the source dimensions even before presence is attached.
++            // Otherwise early cursor-addressed output wraps to the browser size.
++            if let Some(view) = terminal_view.upgrade(ctx) {
++                view.update(ctx, |view, ctx| view.resize_from_sharer_update(window_size, ctx));
++            }
++            ctx.spawn_stream_local(
++                crate::private_share::browser::scroll_stream(),
++                |events, (dx, dy, bottom), ctx| {
++                    if let Some(view) = events.terminal_view.upgrade(ctx) {
++                        view.update(ctx, |view, ctx| view.scroll_web_viewer(dx, dy, bottom, ctx));
++                    }
++                },
++                |_, _| {},
++            );
++        }
+         let scrollback_blocks = decode_scrollback(&scrollback);
+         let is_alt_screen_active = scrollback.is_alt_screen_active;
+         {
 diff --git a/app/src/terminal/shared_session/viewer/network.rs b/app/src/terminal/shared_session/viewer/network.rs
 index 84b3665..bdc99c8 100644
 --- a/app/src/terminal/shared_session/viewer/network.rs
@@ -1369,6 +1515,94 @@ index fc2c5d9..769b2ed 100644
          self.model
              .lock()
              .set_write_to_pty_events_for_shared_session_tx(write_to_pty_events_tx);
+diff --git a/app/src/terminal/view.rs b/app/src/terminal/view.rs
+index 6a63e6b..95b9655 100644
+--- a/app/src/terminal/view.rs
++++ b/app/src/terminal/view.rs
+@@ -1305,6 +1305,13 @@ impl SizeUpdateBuilder {
+             }
+         };
+ 
++        #[cfg(target_family = "wasm")]
++        let new_size = if let Some((rows, cols)) = view.web_share_size {
++            new_size.with_rows_and_columns(rows, cols)
++        } else {
++            new_size
++        };
++
+         // Adjust the gap size to maintain the model invariant that the height of the
+         // gap + all block_heights after the gap equals the height of the current
+         // space in which to render the blocklist.  Note that we also need to run this
+@@ -2556,6 +2563,8 @@ pub struct TerminalView {
+     alt_screen_vertical_scroll_state: ScrollStateHandle,
+     /// Lines from the top of the content we are scrolled in the alt screen.
+     alt_screen_scroll_top: Lines,
++    #[cfg(target_family = "wasm")]
++    web_share_size: Option<(usize, usize)>,
+ 
+     /// Scroll state for scrolling horizontally.
+     horizontal_clipped_scroll_state: ClippedScrollStateHandle,
+@@ -4395,6 +4404,8 @@ impl TerminalView {
+             blocklist_vertical_scroll_state: Default::default(),
+             alt_screen_vertical_scroll_state: Default::default(),
+             alt_screen_scroll_top: Lines::zero(),
++            #[cfg(target_family = "wasm")]
++            web_share_size: None,
+             horizontal_clipped_scroll_state: Default::default(),
+             is_selecting: false,
+             context_menu_state: None,
+@@ -10209,6 +10220,39 @@ impl TerminalView {
+         }
+     }
+ 
++    #[cfg(target_family = "wasm")]
++    pub(crate) fn scroll_web_viewer(
++        &mut self,
++        dx: f32,
++        dy: f32,
++        bottom: bool,
++        ctx: &mut ViewContext<Self>,
++    ) {
++        let Some((_, cols)) = self.web_share_size else {
++            return;
++        };
++        if dx != 0. {
++            let width = self.size_info.cell_width_px.as_f32() * cols as f32
++                + 2. * self.size_info.padding_x_px().as_f32();
++            let max = (width - self.content_element_width_px(ctx)).max(0.);
++            let state = &self.horizontal_clipped_scroll_state;
++            state.scroll_to((state.scroll_start().as_f32() + dx).clamp(0., max).into_pixels());
++        }
++        if dy != 0. || bottom {
++            let lines = dy.into_pixels().to_lines(self.size_info.cell_height_px);
++            let alt = self.model.lock().is_alt_screen_active();
++            if alt {
++                self.alt_screen_scroll_top =
++                    crate::private_share::browser::pan_alt(lines.as_f64(), bottom).into_lines();
++            } else if bottom {
++                self.update_scroll_position_locking(ScrollPositionUpdate::AfterEnd, ctx);
++            } else {
++                self.scroll((-lines.as_f64()).into_lines(), ctx);
++            }
++        }
++        ctx.notify();
++    }
++
+     fn scroll(&mut self, delta: Lines, ctx: &mut ViewContext<Self>) {
+         self.dismiss_tooltips(ctx);
+         self.update_scroll_position_locking(
+@@ -30093,7 +30137,10 @@ fn maybe_wrap_terminal_element_in_scrollable(
+     let nonactive_thumb_background = theme.disabled_text_color(theme.background()).into();
+     let active_thumb_background = theme.main_text_color(theme.background()).into();
+     let track_background = Fill::None;
+-    let scrollbar_appearance = ScrollableAppearance::new(SCROLLBAR_WIDTH, true);
++    // On the web the bottom row frequently contains a TUI's input line.
++    // Allocate a gutter rather than painting the thumb over the last cells.
++    let scrollbar_appearance =
++        ScrollableAppearance::new(SCROLLBAR_WIDTH, !cfg!(target_family = "wasm"));
+     match (is_scrollable_vertical, is_scrollable_horizontal) {
+         (true, true) => {
+             let config = DualAxisConfig::Manual {
 diff --git a/app/src/terminal/view/init.rs b/app/src/terminal/view/init.rs
 index 149a9a8..3738998 100644
 --- a/app/src/terminal/view/init.rs
@@ -1416,7 +1650,7 @@ index 846d95e..db6daef 100644
                      .into_item(),
              );
 diff --git a/app/src/terminal/view/shared_session/view_impl.rs b/app/src/terminal/view/shared_session/view_impl.rs
-index cae0b48..c9dc322 100644
+index cae0b48..d3c2301 100644
 --- a/app/src/terminal/view/shared_session/view_impl.rs
 +++ b/app/src/terminal/view/shared_session/view_impl.rs
 @@ -584,6 +584,15 @@ impl TerminalView {
@@ -1484,6 +1718,56 @@ index cae0b48..c9dc322 100644
          let viewed_ambient_task_id = self.ambient_agent_task_id_for_details_panel(ctx);
          let handoff_continuation_state = self.cloud_conversation_continuation_ui_state(ctx);
          let should_insert_legacy_tombstone = {
+@@ -1100,10 +1113,11 @@ impl TerminalView {
+     /// (2) After the second interval, we show a warning modal
+     /// (3) After the third interval, we end the session
+     pub fn reset_sharer_inactivity_timer(&mut self, ctx: &mut ViewContext<Self>) {
+-        // For ambient agent shared sessions, we do not auto-revoke roles or end the
+-        // session due to inactivity. Clear any existing timer and return early so
+-        // the session stays open until explicitly closed.
+-        if self.model.lock().is_shared_ambient_agent_session() {
++        // TermView shares can run unattended. Never arm any of the three
++        // inactivity stages, including the first one that revokes editing.
++        if crate::private_share::can_publish()
++            || self.model.lock().is_shared_ambient_agent_session()
++        {
+             if let Some(sharer) = self.shared_session_sharer_mut()
+                 && let Some(old_abort_handle) = sharer.inactivity_timer_abort_handle.take()
+             {
+@@ -1995,17 +2009,25 @@ impl TerminalView {
+         new_sharer_size: WindowSize,
+         ctx: &mut ViewContext<Self>,
+     ) {
++        #[cfg(target_family = "wasm")]
++        {
++            self.web_share_size = Some((
++                new_sharer_size.num_rows.max(1),
++                new_sharer_size.num_cols.max(1),
++            ));
++        }
+         if let Some(viewer) = self.shared_session_viewer_mut() {
+             viewer.sharer_size = Some(new_sharer_size);
+-
+-            let size_update = SizeUpdateBuilder::for_shared_session_update(
+-                *self.size_info,
+-                new_sharer_size.num_rows,
+-                new_sharer_size.num_cols,
+-            )
+-            .build(self, ctx);
+-            self.resize_internal(size_update, ctx);
++        } else if !cfg!(target_family = "wasm") {
++            return;
+         }
++        let size_update = SizeUpdateBuilder::for_shared_session_update(
++            *self.size_info,
++            new_sharer_size.num_rows,
++            new_sharer_size.num_cols,
++        )
++        .build(self, ctx);
++        self.resize_internal(size_update, ctx);
+     }
+ 
+     /// Returns true if viewer-driven sizing should be active.
 diff --git a/app/src/terminal/view/use_agent_footer/mod.rs b/app/src/terminal/view/use_agent_footer/mod.rs
 index edc8dcc..7a295e9 100644
 --- a/app/src/terminal/view/use_agent_footer/mod.rs
@@ -1571,7 +1855,7 @@ index 853a1a9..5a20a0a 100644
  
          let segments = url
 diff --git a/app/src/workspace/view.rs b/app/src/workspace/view.rs
-index b7d27d1..d251ce2 100644
+index b7d27d1..eeb6d4b 100644
 --- a/app/src/workspace/view.rs
 +++ b/app/src/workspace/view.rs
 @@ -4800,7 +4800,13 @@ impl Workspace {
@@ -1581,9 +1865,9 @@ index b7d27d1..d251ce2 100644
 -            let toast = DismissibleToast::default("Remote control link copied.".to_string());
 +            let message =
 +                if crate::private_share::origin().is_some_and(|url| url.starts_with("http://")) {
-+                    "本机预览链接已复制 · 仅本机可打开"
++                    "本机链接已复制 · 仅本机可打开并操作"
 +                } else {
-+                    "自建分享链接已复制 · 访客默认只读"
++                    "自建分享链接已复制 · 持有链接即可操作终端"
 +                };
 +            let toast = DismissibleToast::default(message.to_string());
              toast_stack.add_ephemeral_toast(toast, ctx);

@@ -1,23 +1,23 @@
 {
   "warp.wasm.gz.part00": {
     "bytes": 6291456,
-    "sha256": "1430b53a8067f8c7bb09159efbbf4c8dc02e0370b2e567a716a3bb9f88f6123d"
+    "sha256": "7211558acf06c386596a5caeaf7447808aaed9436321311c6f965a5ab1dd65ab"
   },
   "warp.wasm.gz.part01": {
     "bytes": 6291456,
-    "sha256": "cccb81df322d2694aafa1e444d0f67e174b5e0db292f367b38f17f03ac404eca"
+    "sha256": "adb2f955c6818099b26e53d8067ce46daf011e2bab180b8532e015575f19413a"
   },
   "warp.wasm.gz.part02": {
     "bytes": 6291456,
-    "sha256": "8e3792de9e3de98978b6b4bfffff107dc51f3da7a1e4b802b27bedd829f47c97"
+    "sha256": "6330aacab06fe858e004740862cdec36bf3cdb4b16ebbe6b308fc16f0336785c"
   },
   "warp.wasm.gz.part03": {
     "bytes": 6291456,
-    "sha256": "a8646dba003fab9b7a541c404ff0f2d5283335301295356f7f2cba000eb4f278"
+    "sha256": "69e8d3467a12bfec4b6f23928fe3b291cac520c71cfabb71b3e53252581581b6"
   },
   "warp.wasm.gz.part04": {
-    "bytes": 6194092,
-    "sha256": "0686acb2d1e39666d7e56ed86bc75d6a8a8b3bb1c70ad48ef992a13606c2988e"
+    "bytes": 6220131,
+    "sha256": "5f690606a73f58fed02fa99635540c45dce0385fdc53dbd1d498e1d577410ef4"
   },
   "NotoSansSC-Regular.ttf.gz": {
     "bytes": 6303490,
